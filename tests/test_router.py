@@ -10,6 +10,7 @@ from llm_gateway.observability.timeline import Timeline
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.providers.registry import Providers
 from llm_gateway.routing.catalog import Catalog, ChatModel, EmbeddingModel
+from llm_gateway.routing.circuit import Circuits
 from llm_gateway.routing.router import ChatPlan, Router
 from llm_gateway.routing.rules import Experiment, RoutingRule, in_treatment
 from tests.fakes import FakeProvider, chat_request
@@ -29,7 +30,7 @@ TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "
 
 def make_router(*providers: str) -> tuple[Router, dict[str, FakeProvider]]:
     fakes = {name: FakeProvider() for name in providers or ("a", "b")}
-    return Router(CATALOG, Providers(chat={**fakes}, embedding={**fakes})), fakes
+    return Router(CATALOG, Providers(chat={**fakes}, embedding={**fakes}), Circuits()), fakes
 
 
 ROUTER, FAKES = make_router()

@@ -17,7 +17,8 @@ from llm_gateway.limits.rate import RateLimiter
 from llm_gateway.main import create_app, make_redis
 from llm_gateway.providers.base import UpstreamError
 from llm_gateway.providers.registry import Providers
-from llm_gateway.routing.catalog import build_catalog
+from llm_gateway.routing.catalog import Catalog, build_catalog
+from llm_gateway.routing.circuit import Circuits
 from llm_gateway.routing.router import Router
 from llm_gateway.schemas.chat import (
     ChatCompletion,
@@ -76,7 +77,9 @@ class FakeProvider:
 
     The stream is: role + "Hello", " there", the finish chunk, the usage chunk. Set `error`
     to raise it before chunk number `fail_at` (0 = before the first), or `hang_at` to stall
-    there forever, like a slow provider."""
+    there forever, like a slow provider. `failures[model]` decides that model's next calls,
+    one each, in order, before anything else: an error fails the call, None lets it through.
+    For retries and fallbacks."""
 
     name = "ollama"
 
@@ -84,14 +87,20 @@ class FakeProvider:
         self.error: UpstreamError | None = None
         self.fail_at = 0
         self.hang_at: int | None = None
+        self.failures: dict[str, list[UpstreamError | None]] = {}
         self.models: list[str] = []
         self.stream_closed = False
 
     async def aclose(self) -> None:
         pass
 
-    async def chat(self, req: ChatCompletionRequest, model: str) -> ChatCompletion:
+    def _called(self, model: str) -> None:
         self.models.append(model)
+        if (queue := self.failures.get(model)) and (error := queue.pop(0)) is not None:
+            raise error
+
+    async def chat(self, req: ChatCompletionRequest, model: str) -> ChatCompletion:
+        self._called(model)
         if self.error is not None:
             raise self.error
         message = ResponseMessage(content="Hello there")
@@ -106,7 +115,7 @@ class FakeProvider:
     async def chat_stream(
         self, req: ChatCompletionRequest, model: str
     ) -> AsyncGenerator[ChatCompletionChunk]:
-        self.models.append(model)
+        self._called(model)
         try:
             for i, chunk in enumerate(stream_chunks(model)):
                 if self.error is not None and i == self.fail_at:
@@ -118,7 +127,7 @@ class FakeProvider:
             self.stream_closed = True
 
     async def embed(self, req: EmbeddingRequest, model: str) -> EmbeddingResponse:
-        self.models.append(model)
+        self._called(model)
         if self.error is not None:
             raise self.error
         return EmbeddingResponse(
@@ -172,21 +181,25 @@ def key_store(lookup: FakeLookup | None = None, ttl_s: float = 3600) -> KeyStore
 
 
 def gateway_app(
-    provider: FakeProvider, keys: KeyStore | None = None, limiter: RateLimiter | None = None
+    provider: FakeProvider,
+    keys: KeyStore | None = None,
+    limiter: RateLimiter | None = None,
+    catalog: Catalog | None = None,
 ) -> FastAPI:
     """The real app with `provider` as its only provider and TEST_KEY as its only key, which
     has no rate limits. The default limiter's Redis is unreachable. The lifespan doesn't run."""
     app = create_app()
-    app.state.router = fake_router(provider)
+    app.state.router = fake_router(provider, catalog)
     app.state.keys = keys or key_store()
     app.state.limiter = limiter or unreachable_limiter()
     return app
 
 
-def fake_router(provider: FakeProvider) -> Router:
-    """The real catalog, with `provider` serving every Ollama model."""
+def fake_router(provider: FakeProvider, catalog: Catalog | None = None) -> Router:
+    """The real catalog (or `catalog`), with `provider` serving every Ollama model. Its
+    circuits are local: no Redis."""
     providers = Providers(chat={"ollama": provider}, embedding={"ollama": provider})
-    return Router(build_catalog(get_settings()), providers)
+    return Router(catalog or build_catalog(get_settings()), providers, Circuits())
 
 
 def unreachable_limiter() -> RateLimiter:

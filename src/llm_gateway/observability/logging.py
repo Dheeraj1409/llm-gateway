@@ -3,7 +3,7 @@ from typing import Any
 import structlog
 
 from llm_gateway.observability.exchange import Exchange
-from llm_gateway.observability.timeline import LLM_STEP, READ_BODY_STEP, ms
+from llm_gateway.observability.timeline import LLM_STEP, READ_BODY_STEP, RETRY_WAIT_STEP, ms
 
 log = structlog.get_logger()
 
@@ -61,6 +61,8 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
             fields["route"] = ctx.route
         if ctx.experiment is not None:
             fields["experiment"] = ctx.experiment
+        if ctx.circuit_open:
+            fields["circuit_open"] = ctx.circuit_open
     if (ctx := x.routed) is not None:
         fields |= {
             "provider": ctx.provider,
@@ -72,13 +74,20 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
             "prompt_tokens": ctx.prompt_tokens,
             "prompt_tokens_est": ctx.prompt_estimate,  # to check the estimate against
             "completion_tokens": ctx.completion_tokens,
-            # duration_ms = read_body_ms + upstream_ms + overhead_ms
+            # duration_ms = read_body_ms + upstream_ms + overhead_ms (+ retry_wait_ms)
             "read_body_ms": ms(t.step_ns(READ_BODY_STEP)),
             "upstream_ms": ms(t.step_ns(LLM_STEP)),
             "overhead_ms": ms(t.overhead_ns()),
         }
         if ctx.stream and (ttft := t.ttft_ns()) is not None:
             fields["ttft_ms"] = ms(ttft)
+        if (attempts := len(t.llm_steps())) > 1:
+            # upstream_ms then sums every attempt
+            fields |= {
+                "attempts": attempts,
+                "attempt_errors": ctx.attempt_errors,
+                "retry_wait_ms": ms(t.step_ns(RETRY_WAIT_STEP)),
+            }
     if x.status is None or x.status >= 500:
         log.warning("request", **fields)
     else:

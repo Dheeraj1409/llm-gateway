@@ -12,7 +12,7 @@ adding containers. /metrics is unauthenticated, like /health: the ingress must r
 
 import structlog
 from fastapi import APIRouter, Response
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
 from llm_gateway.observability.exchange import Exchange
 
@@ -31,6 +31,18 @@ LLM_REQUESTS = Counter(
     "gateway_llm_requests",
     "Requests routed to a model. outcome: ok, interrupted, or the upstream error kind.",
     ["endpoint", "app", "feature", "provider", "model", "outcome"],
+)
+ATTEMPTS = Counter(
+    "gateway_llm_attempts",
+    "Calls to a model, each retry and fallback counted: the provider's own error rate, which "
+    "gateway_llm_requests hides once a retry or fallback has answered. outcome: ok, "
+    "interrupted, or the upstream error kind.",
+    ["endpoint", "provider", "model", "outcome"],
+)
+CIRCUIT_STATE = Gauge(
+    "gateway_circuit_state",
+    "Each model's circuit in this process: 0 closed, 1 half-open, 2 open (out of rotation).",
+    ["provider", "model"],
 )
 TOKENS = Counter(
     "gateway_llm_tokens",
@@ -83,6 +95,9 @@ def record(x: Exchange) -> None:
     feature = feature_label(ctx.app_id, ctx.feature)
     outcome = ctx.upstream_error or ctx.outcome
     LLM_REQUESTS.labels(ctx.endpoint, ctx.app_id, feature, provider, model, outcome).inc()
+    for step in t.llm_steps():
+        attempt = step.error or ctx.outcome  # only the last attempt can end without an error
+        ATTEMPTS.labels(ctx.endpoint, step.provider or "", step.model or "", attempt).inc()
     if ctx.prompt_tokens is not None:
         TOKENS.labels(ctx.app_id, feature, provider, model, "prompt").inc(ctx.prompt_tokens)
     if ctx.completion_tokens is not None:

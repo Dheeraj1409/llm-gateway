@@ -12,6 +12,14 @@ os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@127.0.0.1:1/test"
 os.environ["REDIS_URL"] = "redis://127.0.0.1:1/0"
 
 
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retries go at once in tests; test_retry.py checks the back-off itself."""
+    from llm_gateway.pipeline import retry
+
+    monkeypatch.setattr(retry, "BACKOFF_S", 0.0)
+
+
 @pytest.fixture
 def anyio_backend() -> str:
     """Async tests run on asyncio only, like the app (anyio's plugin would add trio too)."""

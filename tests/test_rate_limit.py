@@ -159,10 +159,10 @@ async def test_buckets_refill(redis: Redis) -> None:
 @needs_redis
 async def test_limits_too_high_to_reach_still_work(limiter: RateLimiter, redis: Redis) -> None:
     # One request is 0.00006 ms of a 10^9 RPM bucket: below the float resolution of the clock.
+    # A script error would fail open as "unavailable". (The keys live 1 ms: don't check them.)
     limits = RateLimits(rpm=10**9, tpm=10**9)
     for _ in range(3):
         assert (await limiter.acquire("a", "u1", limits, 1)).status == "ok"
-    assert await redis.exists("rl:{a}:rpm", "rl:{a}:tpm") == 2
 
 
 @needs_redis

@@ -8,9 +8,10 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-LLM_STEP = "llm"  # waiting on the model provider
+LLM_STEP = "llm"  # waiting on the model provider: one step per attempt
+RETRY_WAIT_STEP = "retry_wait"  # the back-off before retrying a failed attempt
 READ_BODY_STEP = "read_body"  # waiting on the client to send the request body
-_WAITING = (LLM_STEP, READ_BODY_STEP)  # the time that isn't gateway overhead
+_WAITING = (LLM_STEP, RETRY_WAIT_STEP, READ_BODY_STEP)  # the time that isn't gateway overhead
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +20,8 @@ class Step:
     start: int  # perf_counter_ns()
     end: int
     error: str | None = None
+    provider: str | None = None  # LLM steps: the model this attempt called
+    model: str | None = None
 
 
 class Timeline:
@@ -33,9 +36,17 @@ class Timeline:
 
     now = staticmethod(time.perf_counter_ns)
 
-    def add(self, name: str, start: int, *, error: str | None = None) -> None:
+    def add(
+        self,
+        name: str,
+        start: int,
+        *,
+        error: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> None:
         """Records a step that started at `start` and ends now."""
-        self.steps.append(Step(name, start, time.perf_counter_ns(), error))
+        self.steps.append(Step(name, start, time.perf_counter_ns(), error, provider, model))
 
     @contextmanager
     def step(self, name: str) -> Generator[None]:
@@ -65,12 +76,17 @@ class Timeline:
     def overhead_ns(self) -> int:
         """Added latency: everything but waiting on the client's body and on the provider.
 
-        The body is excluded because a slow sender isn't gateway time: a client whose TCP
-        stack holds back the body (Nagle against delayed ACKs) stalls a request ~40 ms.
+        The back-off between attempts counts as waiting on the provider: it's the price of a
+        failure upstream, not of the gateway's own work. The body is excluded because a slow
+        sender isn't gateway time: a client whose TCP stack holds back the body (Nagle against
+        delayed ACKs) stalls a request ~40 ms.
         For a stream, relaying each chunk overlaps with the model generating the next one, so
         it adds nothing to the total. It counts as upstream time here, and the overhead is the
         time before the first upstream call plus the time after the last one."""
         return self.duration_ns() - sum(self.step_ns(name) for name in _WAITING)
+
+    def llm_steps(self) -> list[Step]:
+        return [s for s in self.steps if s.name == LLM_STEP]
 
     def ttft_ns(self) -> int | None:
         return None if self.first_byte is None else self.first_byte - self.start

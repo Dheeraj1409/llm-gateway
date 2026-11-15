@@ -8,7 +8,8 @@ fallbacks (Topic 9). No I/O: the catalog is in code, and the rules come cached w
     split    a user in the feature's experiment gets its models first, then the target's
 
 Provider health isn't checked here. It can change between attempts, so the call loop
-(Topic 9) skips a provider whose circuit is open.
+(pipeline/retry.py) skips a model whose circuit is open. Each route carries its model's
+circuit, so that check is one attribute away.
 """
 
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.providers.base import ChatProvider, EmbeddingProvider
 from llm_gateway.providers.registry import Providers
 from llm_gateway.routing.catalog import TIERS, Catalog, ChatModel, EmbeddingModel
+from llm_gateway.routing.circuit import Circuit, Circuits
 from llm_gateway.routing.rules import Arm, RouteSource, RoutingRule, in_treatment
 from llm_gateway.schemas.chat import ChatCompletionRequest
 
@@ -33,6 +35,7 @@ _NO_RULE = RoutingRule()
 class ChatRoute:
     model: ChatModel
     provider: ChatProvider
+    circuit: Circuit
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +50,7 @@ class ChatPlan:
 class EmbeddingRoute:
     model: EmbeddingModel
     provider: EmbeddingProvider
+    circuit: Circuit
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,11 +63,11 @@ class _Need:
 
 
 class Router:
-    def __init__(self, catalog: Catalog, providers: Providers) -> None:
+    def __init__(self, catalog: Catalog, providers: Providers, circuits: Circuits) -> None:
         """A model whose provider isn't configured (Gemini without a key) is left out, as if
         it weren't in the catalog."""
         chat = {
-            m.id: ChatRoute(m, providers.chat[m.provider])
+            m.id: ChatRoute(m, providers.chat[m.provider], circuits.get(m.provider, m.id))
             for m in catalog.chat
             if m.provider in providers.chat
         }
@@ -72,7 +76,7 @@ class Router:
         for tier, members in catalog.tiers.items():
             self._chat[tier] = tuple(chat[m] for m in members if m in chat)
         self._embedding = {
-            m.id: EmbeddingRoute(m, providers.embedding[m.provider])
+            m.id: EmbeddingRoute(m, providers.embedding[m.provider], circuits.get(m.provider, m.id))
             for m in catalog.embedding
             if m.provider in providers.embedding
         }

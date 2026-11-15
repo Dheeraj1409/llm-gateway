@@ -3,7 +3,7 @@
 The steps don't share an interface: a cache hit skips the rest, retries wrap only the provider
 call, and output guardrails may call the provider again. So each step is an explicit call:
 
-    route (Topic 8) -> rate limits (7) -> provider call (retries + fallback, 9) -> settle tokens
+    route -> rate limits -> provider call (retries + fallback: pipeline/retry.py) -> settle
 
 Routing comes first because it does no I/O and can refuse the request (unknown model, too
 long): such a request then spends none of the caller's quota and never touches Redis.
@@ -18,6 +18,8 @@ metrics and trace once the response is sent.
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from dataclasses import dataclass
+from functools import partial
 
 from pydantic import BaseModel
 from pydantic_core import to_json
@@ -25,10 +27,12 @@ from pydantic_core import to_json
 from llm_gateway.errors import from_upstream
 from llm_gateway.limits import tokens
 from llm_gateway.limits.rate import RateLimiter, Reservation
-from llm_gateway.observability.timeline import LLM_STEP, Timeline
+from llm_gateway.observability.timeline import Timeline
 from llm_gateway.pipeline.admission import admit, used_tokens
 from llm_gateway.pipeline.context import RequestContext
+from llm_gateway.pipeline.retry import with_fallback
 from llm_gateway.providers.base import UpstreamError
+from llm_gateway.routing.circuit import Permit
 from llm_gateway.routing.router import ChatPlan, ChatRoute, Router
 from llm_gateway.schemas.chat import (
     ChatCompletion,
@@ -46,28 +50,29 @@ async def complete(
     plan = _route(ctx, req, router)
     reservation = await admit(ctx, limiter, tokens.output_cap(req))
     try:
-        return await _complete(ctx, req, plan.routes[0])
+        return await with_fallback(ctx, plan.routes, partial(_complete, ctx, req))
     finally:
         reservation.settle(used_tokens(ctx, generated=False))
 
 
 async def _complete(
-    ctx: RequestContext, req: ChatCompletionRequest, route: ChatRoute
+    ctx: RequestContext, req: ChatCompletionRequest, route: ChatRoute, permit: Permit
 ) -> ChatCompletion:
-    _calling(ctx, route)
+    ctx.calling(route.model.provider, route.model.id)
     start = Timeline.now()
     try:
         reply = await route.provider.chat(req, route.model.id)
     except UpstreamError as e:
         ctx.fail(e)
-        raise from_upstream(e) from e
+        raise
     finally:
-        ctx.timeline.add(LLM_STEP, start, error=ctx.upstream_error)
+        ctx.end_call(start)
     reply.id = ctx.completion_id
     ctx.prompt_tokens = reply.usage.prompt_tokens
     ctx.completion_tokens = reply.usage.completion_tokens
     ctx.finish_reason = reply.choices[0].finish_reason
     ctx.outcome = "ok"
+    route.circuit.succeeded(permit)
     return reply
 
 
@@ -76,21 +81,32 @@ async def open_stream(
 ) -> AsyncGenerator[bytes]:
     """Returns once the first chunk has arrived. Starlette sends 200 and the headers before it
     reads the body, so this wait is what lets a failure up to the first chunk still be an
-    ordinary HTTP error. Topic 9 retries and falls back around `_first_chunk`."""
+    ordinary HTTP error, and lets it be retried or fall back."""
     plan = _route(ctx, req, router)
     reservation = await admit(ctx, limiter, tokens.output_cap(req))
     try:
-        chunks, first, start = await _first_chunk(ctx, req, plan.routes[0])
+        started = await with_fallback(ctx, plan.routes, partial(_first_chunk, ctx, req))
     except BaseException:
         reservation.settle(used_tokens(ctx, generated=False))
         raise
-    return _relay(ctx, req, chunks, first, start, reservation)
+    return _relay(ctx, req, started, reservation)
+
+
+@dataclass(frozen=True, slots=True)
+class _Started:
+    """A stream whose first chunk has arrived."""
+
+    route: ChatRoute
+    permit: Permit  # reported to the circuit when the stream ends
+    chunks: AsyncGenerator[ChatCompletionChunk]
+    first: ChatCompletionChunk
+    start: int  # when the attempt started
 
 
 async def _first_chunk(
-    ctx: RequestContext, req: ChatCompletionRequest, route: ChatRoute
-) -> tuple[AsyncGenerator[ChatCompletionChunk], ChatCompletionChunk, int]:
-    _calling(ctx, route)
+    ctx: RequestContext, req: ChatCompletionRequest, route: ChatRoute, permit: Permit
+) -> _Started:
+    ctx.calling(route.model.provider, route.model.id)
     start = Timeline.now()
     chunks = route.provider.chat_stream(req, route.model.id)
     try:
@@ -101,39 +117,40 @@ async def _first_chunk(
             )
     except UpstreamError as e:
         ctx.fail(e)
-        ctx.timeline.add(LLM_STEP, start, error=e.kind)
-        raise from_upstream(e) from e
-    return chunks, first, start
+        ctx.end_call(start)
+        raise
+    return _Started(route, permit, chunks, first, start)
 
 
 async def _relay(
-    ctx: RequestContext,
-    req: ChatCompletionRequest,
-    chunks: AsyncGenerator[ChatCompletionChunk],
-    first: ChatCompletionChunk,
-    upstream_start: int,
-    reservation: Reservation,
+    ctx: RequestContext, req: ChatCompletionRequest, started: _Started, reservation: Reservation
 ) -> AsyncGenerator[bytes]:
     """SSE events for the client. [DONE] goes out only after a complete answer. A failure
     after the first byte can't change the 200, so it goes out as an error event in our
-    envelope, which the OpenAI SDK raises as APIError. If the client leaves, closing this
-    generator closes `chunks`, which drops the upstream connection and stops generation."""
+    envelope, which the OpenAI SDK raises as APIError. The model's circuit hears how the
+    stream ended: done, failed, or neither (the client left). If the client leaves, closing
+    this generator closes the chunks, which drops the upstream connection and stops
+    generation."""
     send_usage = req.stream_options is not None and req.stream_options.include_usage
-    last = DONE
+    circuit, last = started.route.circuit, DONE
     try:
-        async with aclosing(chunks):
-            if event := _event(ctx, first, send_usage):
+        async with aclosing(started.chunks) as chunks:
+            if event := _event(ctx, started.first, send_usage):
                 yield event
             async for chunk in chunks:
                 if event := _event(ctx, chunk, send_usage):
                     yield event
         ctx.outcome = "ok"
+        circuit.succeeded(started.permit)
     except UpstreamError as e:
         ctx.fail(e)
+        circuit.failed(started.permit, e)
         last = _sse(from_upstream(e).to_body())
     finally:
         # Also when the client leaves: the step ends, and the outcome stays "interrupted".
-        ctx.timeline.add(LLM_STEP, upstream_start, error=ctx.upstream_error)
+        if ctx.outcome == "interrupted":
+            circuit.release(started.permit)
+        ctx.end_call(started.start)
         reservation.settle(used_tokens(ctx, generated=True))
     yield last
 
@@ -172,9 +189,3 @@ def _route(ctx: RequestContext, req: ChatCompletionRequest, router: Router) -> C
         plan = router.chat(ctx, req)
     ctx.route, ctx.experiment = plan.source, plan.experiment
     return plan
-
-
-def _calling(ctx: RequestContext, route: ChatRoute) -> None:
-    """Set when the call starts, not when routed: a request the limits refuse never reached
-    a model, and with fallbacks (Topic 9) the model can change between attempts."""
-    ctx.provider, ctx.model = route.model.provider, route.model.id

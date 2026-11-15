@@ -2,9 +2,10 @@
 
 The spans are built from the request's timeline after the response has been sent, with the
 recorded start and end times: a root SERVER span, one child per step, and a CLIENT span per
-model call carrying the GenAI semantic-convention attributes, which Langfuse reads as a
-generation. The `langfuse.*` attributes are for what the conventions don't cover; Langfuse
-wants trace-level ones (user, metadata) on every span.
+model call (each retry and fallback is one) carrying the GenAI semantic-convention attributes,
+which Langfuse reads as a generation. Usage and finish reason go on the last call's span.
+The `langfuse.*` attributes are for what the conventions don't cover; Langfuse wants
+trace-level ones (user, metadata) on every span.
 
 Prompts and completions are not exported: PII masking (Topic 12) has to run first.
 
@@ -79,8 +80,10 @@ def export(x: Exchange) -> str | None:
         root.record_exception(x.crash)
 
     parent = trace.set_span_in_context(root)
+    calls = t.llm_steps()
+    last = calls[-1] if calls else None
     for step in t.steps:
-        _step_span(step, x, parent, common)
+        _step_span(step, x, parent, common, last=step is last)
     root.end(end_time=t.wall(t.end))
     return format_trace_id(root.get_span_context().trace_id)
 
@@ -114,6 +117,8 @@ def _root_attributes(x: Exchange) -> dict[str, Any]:
             attributes["gateway.route"] = ctx.route
         if ctx.experiment is not None:
             attributes["gateway.experiment"] = ctx.experiment
+        if ctx.circuit_open:
+            attributes["gateway.circuit_open"] = ctx.circuit_open
     return attributes
 
 
@@ -127,15 +132,17 @@ def _trace_attributes(ctx: RequestContext | None) -> dict[str, Any]:
     }
 
 
-def _step_span(step: Step, x: Exchange, parent: Context, common: dict[str, Any]) -> None:
+def _step_span(
+    step: Step, x: Exchange, parent: Context, common: dict[str, Any], *, last: bool
+) -> None:
     t, ctx = x.timeline, x.routed
     if step.name == LLM_STEP and ctx is not None:
         span = _tracer.start_span(
-            f"{ctx.endpoint} {ctx.model}",
+            f"{ctx.endpoint} {step.model}",
             context=parent,
             kind=SpanKind.CLIENT,
             start_time=t.wall(step.start),
-            attributes=_llm_attributes(ctx, t) | common,
+            attributes=_llm_attributes(ctx, step, t, last=last) | common,
         )
     else:
         span = _tracer.start_span(
@@ -144,15 +151,17 @@ def _step_span(step: Step, x: Exchange, parent: Context, common: dict[str, Any])
     _end(span, step, t)
 
 
-def _llm_attributes(ctx: RequestContext, t: Timeline) -> dict[str, Any]:
+def _llm_attributes(ctx: RequestContext, step: Step, t: Timeline, *, last: bool) -> dict[str, Any]:
     attributes: dict[str, Any] = {
         "gen_ai.operation.name": ctx.endpoint,  # "chat" / "embeddings", as in the conventions
-        "gen_ai.provider.name": ctx.provider,
-        "gen_ai.request.model": ctx.model,
+        "gen_ai.provider.name": step.provider,
+        "gen_ai.request.model": step.model,
         "gateway.requested_model": ctx.requested_model,
-        "gateway.outcome": ctx.outcome,
+        "gateway.outcome": "error" if step.error else ctx.outcome,
         "langfuse.observation.type": "generation" if ctx.endpoint == "chat" else "embedding",
     }
+    if not last:  # a failed attempt: nothing came back
+        return attributes
     if ctx.prompt_tokens is not None:
         attributes["gen_ai.usage.input_tokens"] = ctx.prompt_tokens
     if ctx.completion_tokens is not None:

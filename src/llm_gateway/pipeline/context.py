@@ -1,8 +1,8 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from llm_gateway.limits.rate import LimitName, RateLimits, Status
-from llm_gateway.observability.timeline import Timeline
+from llm_gateway.observability.timeline import LLM_STEP, Timeline
 from llm_gateway.providers.base import UpstreamError, UpstreamErrorKind
 from llm_gateway.routing.rules import Arm, RouteSource, RoutingRule
 from llm_gateway.schemas.chat import FinishReason
@@ -32,7 +32,11 @@ class RequestContext:
     # None: the app has no rate limits. Else the check's status, or the limit that refused it.
     rate_limit: Status | LimitName | None = None
 
-    provider: str | None = None  # set when the call starts: without one, no model was called
+    circuit_open: list[str] = field(default_factory=list)  # models skipped: out of rotation
+    attempt_errors: list[str] = field(default_factory=list)  # each failed attempt's detail
+
+    # From here on: the latest attempt, which is the one that answered if any did.
+    provider: str | None = None  # set when a call starts: without one, no model was called
     model: str | None = None  # the concrete model called
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
@@ -48,7 +52,20 @@ class RequestContext:
         """The response id, so an id a client reports leads straight to our logs."""
         return f"chatcmpl-{self.request_id}"
 
+    def calling(self, provider: str, model: str) -> None:
+        """Set when an attempt starts, not when routed: a request the limits refuse never
+        reached a model, and a fallback changes the model between attempts."""
+        self.provider, self.model = provider, model
+        self.outcome, self.upstream_error, self.upstream_detail = "interrupted", None, None
+
     def fail(self, error: UpstreamError) -> None:
         self.outcome = "error"
         self.upstream_error = error.kind
         self.upstream_detail = str(error)
+        self.attempt_errors.append(self.upstream_detail)
+
+    def end_call(self, start: int) -> None:
+        """Records the attempt that started at `start` as an LLM step on the timeline."""
+        self.timeline.add(
+            LLM_STEP, start, error=self.upstream_error, provider=self.provider, model=self.model
+        )

@@ -116,10 +116,25 @@ class ProviderError(GatewayError):
 
 
 class ProviderUnavailableError(ProviderError):
-    """No healthy provider for the requested model (e.g. every circuit breaker is open)."""
+    """The model can't take the request right now: the provider is at capacity, or (subclass)
+    every model for it is out of rotation."""
 
     status_code = 503
     default_code = "provider_unavailable"
+
+
+class CircuitOpenError(ProviderUnavailableError):
+    """Every model that could serve the request is out of rotation after repeated failures, so
+    none was called. Retry-After says when the first one gets a trial call again."""
+
+    default_code = "circuit_open"
+
+    def __init__(self, message: str, *, retry_after_s: float):
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+    def headers(self) -> dict[str, str]:
+        return {"Retry-After": str(max(1, math.ceil(self.retry_after_s)))}
 
 
 class ProviderTimeoutError(ProviderError):
@@ -128,7 +143,7 @@ class ProviderTimeoutError(ProviderError):
 
 
 def from_upstream(error: UpstreamError) -> GatewayError:
-    """What the client sees once a provider has failed (in Topic 9: after retries and fallbacks)."""
+    """What the client sees once the last attempt has failed (pipeline/retry.py)."""
     match error.kind:
         case "timeout":
             return ProviderTimeoutError("the model provider timed out")
