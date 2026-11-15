@@ -55,6 +55,8 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
             "user_id": ctx.user_id,
             "feature": ctx.feature,
         }
+        if ctx.rate_limit is not None:
+            fields["rate_limit"] = ctx.rate_limit
     if (ctx := x.routed) is not None:
         fields |= {
             "provider": ctx.provider,
@@ -64,6 +66,7 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
             "upstream_detail": ctx.upstream_detail,
             "finish_reason": ctx.finish_reason,
             "prompt_tokens": ctx.prompt_tokens,
+            "prompt_tokens_est": ctx.prompt_estimate,  # to check the estimate against
             "completion_tokens": ctx.completion_tokens,
             # duration_ms = read_body_ms + upstream_ms + overhead_ms
             "read_body_ms": ms(t.step_ns(READ_BODY_STEP)),

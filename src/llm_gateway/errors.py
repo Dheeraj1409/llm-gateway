@@ -6,6 +6,7 @@ and reads `error.message`. It retries 408/409/429/5xx on its own unless the resp
 carries `x-should-retry: false`.
 """
 
+import math
 from collections.abc import Mapping
 
 from fastapi import FastAPI, Request
@@ -70,18 +71,20 @@ class NotFoundError(GatewayError):
 
 
 class RateLimitError(GatewayError):
-    """Retrying after `retry_after_s` will work, so the SDK's automatic retry is welcome."""
+    """Retrying after the wait will work, so the SDK's automatic retry is welcome. The OpenAI
+    SDK waits for retry-after-ms (or Retry-After, whole seconds) when it is at most 60 s."""
 
     status_code = 429
     error_type = "rate_limit_error"
     default_code = "rate_limit_exceeded"
 
-    def __init__(self, message: str, *, retry_after_s: int):
+    def __init__(self, message: str, *, retry_after_ms: int):
         super().__init__(message)
-        self.retry_after_s = retry_after_s
+        self.retry_after_ms = retry_after_ms
 
     def headers(self) -> dict[str, str]:
-        return {"Retry-After": str(self.retry_after_s)}
+        seconds = max(1, math.ceil(self.retry_after_ms / 1000))
+        return {"Retry-After": str(seconds), "retry-after-ms": str(self.retry_after_ms)}
 
 
 class BudgetExceededError(GatewayError):

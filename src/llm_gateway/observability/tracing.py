@@ -107,6 +107,8 @@ def _root_attributes(x: Exchange) -> dict[str, Any]:
         attributes["http.response.status_code"] = x.status
     if x.error is not None:
         attributes["error.type"] = x.error.code or x.error.type
+    if x.ctx is not None and x.ctx.rate_limit is not None:
+        attributes["gateway.rate_limit"] = x.ctx.rate_limit
     return attributes
 
 

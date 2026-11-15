@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from llm_gateway.auth import keys, queries
 from llm_gateway.db import metadata
+from llm_gateway.limits.rate import RateLimits
 
 URL = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [
@@ -73,3 +74,19 @@ async def test_app_ids_are_unique_slugs(engine: AsyncEngine, app_id: str) -> Non
 async def test_a_key_needs_an_existing_app(engine: AsyncEngine) -> None:
     with pytest.raises(IntegrityError):
         await queries.create_key(engine, "nope", "prod")
+
+
+async def test_the_key_lookup_returns_the_apps_limits(engine: AsyncEngine) -> None:
+    _, secret = await queries.create_key(engine, "blog-writer", "prod")
+    assert await queries.set_limits(engine, "blog-writer", {}) == RateLimits()
+
+    limits = await queries.set_limits(engine, "blog-writer", {"rpm": 600, "user_tpm": 40_000})
+    assert limits == RateLimits(rpm=600, user_tpm=40_000)
+    found = await queries.find_active_key(engine, keys.digest(secret))
+    assert found is not None and found.limits == limits
+
+    removed = await queries.set_limits(engine, "blog-writer", {"rpm": None})
+    assert removed == RateLimits(user_tpm=40_000)
+    assert await queries.set_limits(engine, "no-such-app", {"rpm": 1}) is None
+    with pytest.raises(IntegrityError):
+        await queries.set_limits(engine, "blog-writer", {"tpm": 0})

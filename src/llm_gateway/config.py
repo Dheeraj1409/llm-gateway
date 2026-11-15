@@ -12,6 +12,10 @@ class Settings(BaseSettings):
 
     database_url: SecretStr
     redis_url: SecretStr
+    # Longer than Redis needs (< 1 ms): the wait includes event-loop lag, tens of ms when the
+    # process is CPU-bound, and 50 ms switched the rate limits off under overload. A failure
+    # makes the limiter skip Redis for a second, so even a hung Redis costs little.
+    redis_timeout_s: float = 0.25
 
     # A revoked key keeps working for up to this long; see auth/store.py.
     auth_cache_ttl_s: float = 30.0

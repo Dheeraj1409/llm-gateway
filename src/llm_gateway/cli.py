@@ -4,6 +4,9 @@
     gateway-admin create-key blog-writer --name prod
     gateway-admin list-keys [blog-writer]
     gateway-admin revoke-key <key-id>
+    gateway-admin limits blog-writer [--rpm 600] [--tpm 200000] [--user-rpm 60] [--user-tpm none]
+
+`limits` shows the app's rate limits and changes the ones given; "none" removes a limit.
 
 Rotating a key without downtime: create a second key, deploy the app with it, wait until
 list-keys shows the old key's last use stop moving, then revoke the old key.
@@ -12,6 +15,7 @@ list-keys shows the old key's last use stop moving, then revoke the old key.
 import argparse
 import asyncio
 import sys
+from dataclasses import asdict
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
@@ -35,7 +39,23 @@ def _parser() -> argparse.ArgumentParser:
     create_key.add_argument("--name", default="default", help="a label, e.g. prod")
     commands.add_parser("list-keys").add_argument("app_id", nargs="?")
     commands.add_parser("revoke-key").add_argument("key_id", type=UUID)
+    limits = commands.add_parser("limits", help="per minute; user limits apply to each user")
+    limits.add_argument("app_id")
+    for name in _LIMIT_FLAGS:
+        limits.add_argument(f"--{name.replace('_', '-')}", type=_limit, default=_UNCHANGED)
     return parser
+
+
+_LIMIT_FLAGS = ("rpm", "tpm", "user_rpm", "user_tpm")
+_UNCHANGED = object()
+
+
+def _limit(value: str) -> int | None:
+    if value == "none":
+        return None
+    if not value.isdigit() or int(value) == 0:
+        raise argparse.ArgumentTypeError("a positive integer or 'none'")
+    return int(value)
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -72,6 +92,16 @@ async def _command(engine: AsyncEngine, args: argparse.Namespace) -> int:
                 return 1
             ttl = get_settings().auth_cache_ttl_s
             print(f"revoked; gateway processes stop accepting it within {ttl:g} s")
+        case "limits":
+            changes = {n: v for n in _LIMIT_FLAGS if (v := getattr(args, n)) is not _UNCHANGED}
+            limits = await queries.set_limits(engine, args.app_id, changes)
+            if limits is None:
+                print(f"error: no app {args.app_id!r}", file=sys.stderr)
+                return 1
+            print("  ".join(f"{n} {v or 'none'}" for n, v in asdict(limits).items()))
+            if changes:
+                ttl = get_settings().auth_cache_ttl_s
+                print(f"gateway processes apply the change within {ttl:g} s")
         case _:
             raise AssertionError(args.command)
     return 0

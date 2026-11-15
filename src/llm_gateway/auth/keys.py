@@ -15,6 +15,8 @@ import secrets
 from dataclasses import dataclass
 from uuid import UUID
 
+from llm_gateway.limits.rate import RateLimits
+
 PREFIX = "gwk_"
 _RANDOM_BYTES = 32
 _LENGTH = len(PREFIX) + 43  # base64 of 32 bytes, without padding
@@ -23,10 +25,11 @@ _DISPLAY_LENGTH = len(PREFIX) + 8
 
 @dataclass(frozen=True, slots=True)
 class AppKey:
-    """The authenticated caller: which key, and the app it belongs to."""
+    """The authenticated caller: which key, the app it belongs to, and that app's limits."""
 
     key_id: UUID
     app_id: str
+    limits: RateLimits = RateLimits()
 
 
 @dataclass(frozen=True, slots=True)

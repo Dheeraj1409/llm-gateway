@@ -25,7 +25,7 @@ def make_app() -> FastAPI:
 
     @app.get("/rate-limited")
     async def rate_limited() -> None:
-        raise RateLimitError("too many requests", retry_after_s=7)
+        raise RateLimitError("too many requests", retry_after_ms=6200)
 
     @app.get("/over-budget")
     async def over_budget() -> None:
@@ -81,6 +81,7 @@ def test_rate_limit_says_when_to_retry() -> None:
 
     assert response.status_code == 429
     assert response.headers["retry-after"] == "7"
+    assert response.headers["retry-after-ms"] == "6200"
     assert response.json()["error"]["code"] == "rate_limit_exceeded"
 
 

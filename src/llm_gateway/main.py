@@ -5,13 +5,17 @@ from functools import partial
 import structlog
 from fastapi import FastAPI
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from llm_gateway.api import health, v1
 from llm_gateway.auth.queries import find_active_key
 from llm_gateway.auth.store import KeyStore
-from llm_gateway.config import get_settings
+from llm_gateway.config import Settings, get_settings
 from llm_gateway.db import make_engine
 from llm_gateway.errors import install_error_handlers
+from llm_gateway.limits.rate import RateLimiter
 from llm_gateway.observability import metrics
 from llm_gateway.observability.logging import setup_logging
 from llm_gateway.observability.middleware import ObservabilityMiddleware
@@ -27,7 +31,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     settings = get_settings()
     tracer_provider = setup_tracing(settings)
     app.state.db = make_engine(settings)
-    app.state.redis = Redis.from_url(settings.redis_url.get_secret_value())
+    app.state.redis = make_redis(settings)
+    app.state.limiter = RateLimiter(app.state.redis, timeout_s=settings.redis_timeout_s)
     app.state.providers = build_providers(settings)
     app.state.keys = KeyStore(
         partial(find_active_key, app.state.db),
@@ -42,11 +47,24 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     finally:
         await app.state.providers.aclose()
         await app.state.keys.drain()
+        await app.state.limiter.drain()
         await app.state.redis.aclose()
         await app.state.db.dispose()
         if tracer_provider is not None:
             tracer_provider.shutdown()  # sends the spans still queued
         log.info("shutdown")
+
+
+def make_redis(settings: Settings) -> Redis:
+    """redis-py's defaults (5 s timeouts, 10 retries with back-off) would hold each request for
+    up to a minute on a hung Redis. One immediate retry on a connection error replaces a pooled
+    connection that died, e.g. when Redis restarted; a timeout isn't retried."""
+    return Redis.from_url(
+        settings.redis_url.get_secret_value(),
+        socket_timeout=settings.redis_timeout_s,
+        socket_connect_timeout=settings.redis_timeout_s,
+        retry=Retry(NoBackoff(), 1, supported_errors=(RedisConnectionError,)),
+    )
 
 
 def create_app() -> FastAPI:

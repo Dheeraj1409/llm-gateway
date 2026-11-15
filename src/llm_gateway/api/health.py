@@ -21,16 +21,20 @@ async def live() -> dict[str, str]:
 
 @router.get("/ready")
 async def ready(request: Request) -> JSONResponse:
-    """The process can serve traffic. A load balancer stops sending requests while this is 503."""
+    """The process can serve traffic. A load balancer stops sending requests while this is 503.
+
+    Redis is reported but doesn't decide it: the rate limits (and later the cache) fail open,
+    so requests still work without Redis. If its outage failed this check, every replica would
+    leave the load balancer at once, turning a degraded gateway into a dead one."""
     postgres_ok, redis_ok = await asyncio.gather(
         _check_postgres(request.app.state.db),
         _check_redis(request.app.state.redis),
     )
-    is_ready = postgres_ok and redis_ok
+    status = "ready" if redis_ok else "degraded"
     return JSONResponse(
-        status_code=200 if is_ready else 503,
+        status_code=200 if postgres_ok else 503,
         content={
-            "status": "ready" if is_ready else "unavailable",
+            "status": status if postgres_ok else "unavailable",
             "checks": {
                 "postgres": "ok" if postgres_ok else "down",
                 "redis": "ok" if redis_ok else "down",

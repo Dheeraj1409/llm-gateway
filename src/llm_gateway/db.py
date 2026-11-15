@@ -6,6 +6,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Integer,
     LargeBinary,
     MetaData,
     Table,
@@ -29,6 +30,9 @@ metadata = MetaData(
     }
 )
 
+# NULL passes a CHECK, so this only rejects a limit of 0 or less.
+LIMITS_POSITIVE = "rpm_limit > 0 AND tpm_limit > 0 AND user_rpm_limit > 0 AND user_tpm_limit > 0"
+
 apps = Table(
     "apps",
     metadata,
@@ -36,7 +40,13 @@ apps = Table(
     # and log lines, where a uuid would be unreadable.
     Column("id", Text, primary_key=True),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    # Rate limits (limits/rate.py); NULL means no limit. user_* apply to each user of the app.
+    Column("rpm_limit", Integer),
+    Column("tpm_limit", Integer),
+    Column("user_rpm_limit", Integer),
+    Column("user_tpm_limit", Integer),
     CheckConstraint(r"id ~ '^[a-z0-9][a-z0-9-]{0,63}$'", name="id_is_slug"),
+    CheckConstraint(LIMITS_POSITIVE, name="limits_positive"),
 )
 
 app_keys = Table(

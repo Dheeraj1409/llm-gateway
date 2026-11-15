@@ -258,7 +258,7 @@ def test_a_request_is_one_trace_with_a_span_per_step(
         response = http.post("/v1/chat/completions", json=CHAT)
 
     named = by_name(spans)
-    steps = {"read_body", "auth", "route", "chat llama3.2"}
+    steps = {"read_body", "auth", "rate_limit", "route", "chat llama3.2"}
     assert set(named) == {"POST /v1/chat/completions"} | steps
     root, llm = named["POST /v1/chat/completions"], named["chat llama3.2"]
     assert root.kind == SpanKind.SERVER and llm.kind == SpanKind.CLIENT

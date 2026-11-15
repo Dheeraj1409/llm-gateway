@@ -12,7 +12,9 @@ from fastapi import FastAPI
 from llm_gateway.auth import keys
 from llm_gateway.auth.keys import AppKey
 from llm_gateway.auth.store import KeyStore
-from llm_gateway.main import create_app
+from llm_gateway.config import get_settings
+from llm_gateway.limits.rate import RateLimiter
+from llm_gateway.main import create_app, make_redis
 from llm_gateway.providers.base import UpstreamError
 from llm_gateway.providers.registry import Providers
 from llm_gateway.schemas.chat import (
@@ -167,10 +169,19 @@ def key_store(lookup: FakeLookup | None = None, ttl_s: float = 3600) -> KeyStore
     return KeyStore(lookup or FakeLookup({TEST_KEY: TEST_CALLER}), ttl_s=ttl_s, timeout_s=1)
 
 
-def gateway_app(provider: FakeProvider, keys: KeyStore | None = None) -> FastAPI:
-    """The real app with `provider` as its only provider and TEST_KEY as its only key.
-    The lifespan doesn't run."""
+def gateway_app(
+    provider: FakeProvider, keys: KeyStore | None = None, limiter: RateLimiter | None = None
+) -> FastAPI:
+    """The real app with `provider` as its only provider and TEST_KEY as its only key, which
+    has no rate limits. The default limiter's Redis is unreachable. The lifespan doesn't run."""
     app = create_app()
     app.state.providers = Providers(chat={"ollama": provider}, embedding={"ollama": provider})
     app.state.keys = keys or key_store()
+    app.state.limiter = limiter or unreachable_limiter()
     return app
+
+
+def unreachable_limiter() -> RateLimiter:
+    """A limiter on the conftest Redis URL, where nothing listens."""
+    settings = get_settings()
+    return RateLimiter(make_redis(settings), timeout_s=settings.redis_timeout_s)

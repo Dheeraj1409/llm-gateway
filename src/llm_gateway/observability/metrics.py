@@ -37,6 +37,12 @@ TOKENS = Counter(
     "Tokens the provider reported, by type (prompt or completion).",
     ["app", "feature", "provider", "model", "type"],
 )
+RATE_LIMIT = Counter(
+    "gateway_rate_limit_checks",
+    "Rate-limit checks by result: ok, unavailable (Redis failed, so the request went through "
+    "unchecked), or the limit that refused the request (rpm, tpm, user_rpm, user_tpm).",
+    ["app", "result"],
+)
 # Latency histograms count successful requests only: a fast failure would pull the
 # percentiles down. Feature isn't a label here: each label value costs one series per bucket.
 DURATION = Histogram(
@@ -67,6 +73,8 @@ def record(x: Exchange) -> None:
     error = "" if x.error is None else (x.error.code or x.error.type)
     status = "none" if x.status is None else str(x.status)
     REQUESTS.labels(x.route or "unmatched", status, error).inc()
+    if x.ctx is not None and x.ctx.rate_limit is not None:
+        RATE_LIMIT.labels(x.ctx.app_id, x.ctx.rate_limit).inc()
 
     ctx = x.routed
     if ctx is None:

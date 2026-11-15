@@ -3,13 +3,13 @@
 The steps don't share an interface: a cache hit skips the rest, retries wrap only the provider
 call, and output guardrails may call the provider again. So each step is an explicit call:
 
-    route (Topic 8) -> provider call (retries + fallback, Topic 9)
+    rate limits (Topic 7) -> route (8) -> provider call (retries + fallback, 9) -> settle tokens
 
 The app key is already checked (api/auth.py) when these run. Later topics add, in order:
-limits + budgets (7, 10) and input guardrails (12) before routing; a cache lookup (11) before
-the provider call; output guardrails (13), the cache write (11) and usage accounting (7, 10)
-after it. Each step records its time on ctx.timeline; the middleware logs the request and
-builds its metrics and trace once the response is sent.
+budgets (10) next to the rate limits and input guardrails (12) before routing; a cache lookup
+(11) before the provider call; output guardrails (13), the cache write (11) and the budget
+charge (10) after it. Each step records its time on ctx.timeline; the middleware logs the
+request and builds its metrics and trace once the response is sent.
 """
 
 from collections.abc import AsyncGenerator
@@ -19,17 +19,35 @@ from pydantic import BaseModel
 from pydantic_core import to_json
 
 from llm_gateway.errors import from_upstream
+from llm_gateway.limits import tokens
+from llm_gateway.limits.rate import RateLimiter, Reservation
 from llm_gateway.observability.timeline import LLM_STEP, Timeline
+from llm_gateway.pipeline.admission import admit, used_tokens
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.pipeline.router import chat_route
 from llm_gateway.providers.base import ChatProvider, UpstreamError
 from llm_gateway.providers.registry import Providers
-from llm_gateway.schemas.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionRequest
+from llm_gateway.schemas.chat import (
+    ChatCompletion,
+    ChatCompletionChunk,
+    ChatCompletionRequest,
+    Delta,
+)
 
 DONE = b"data: [DONE]\n\n"
 
 
 async def complete(
+    ctx: RequestContext, req: ChatCompletionRequest, providers: Providers, limiter: RateLimiter
+) -> ChatCompletion:
+    reservation = await admit(ctx, limiter, tokens.chat_prompt(req), tokens.output_cap(req))
+    try:
+        return await _complete(ctx, req, providers)
+    finally:
+        reservation.settle(used_tokens(ctx, generated=False))
+
+
+async def _complete(
     ctx: RequestContext, req: ChatCompletionRequest, providers: Providers
 ) -> ChatCompletion:
     provider, model = _route(ctx, req, providers)
@@ -50,11 +68,23 @@ async def complete(
 
 
 async def open_stream(
-    ctx: RequestContext, req: ChatCompletionRequest, providers: Providers
+    ctx: RequestContext, req: ChatCompletionRequest, providers: Providers, limiter: RateLimiter
 ) -> AsyncGenerator[bytes]:
     """Returns once the first chunk has arrived. Starlette sends 200 and the headers before it
     reads the body, so this wait is what lets a failure up to the first chunk still be an
-    ordinary HTTP error. Topic 9 retries and falls back around this call."""
+    ordinary HTTP error. Topic 9 retries and falls back around `_first_chunk`."""
+    reservation = await admit(ctx, limiter, tokens.chat_prompt(req), tokens.output_cap(req))
+    try:
+        chunks, first, start = await _first_chunk(ctx, req, providers)
+    except BaseException:
+        reservation.settle(used_tokens(ctx, generated=False))
+        raise
+    return _relay(ctx, req, chunks, first, start, reservation)
+
+
+async def _first_chunk(
+    ctx: RequestContext, req: ChatCompletionRequest, providers: Providers
+) -> tuple[AsyncGenerator[ChatCompletionChunk], ChatCompletionChunk, int]:
     provider, model = _route(ctx, req, providers)
     start = Timeline.now()
     chunks = provider.chat_stream(req, model)
@@ -66,7 +96,7 @@ async def open_stream(
         ctx.fail(e)
         ctx.timeline.add(LLM_STEP, start, error=e.kind)
         raise from_upstream(e) from e
-    return _relay(ctx, req, chunks, first, start)
+    return chunks, first, start
 
 
 async def _relay(
@@ -75,6 +105,7 @@ async def _relay(
     chunks: AsyncGenerator[ChatCompletionChunk],
     first: ChatCompletionChunk,
     upstream_start: int,
+    reservation: Reservation,
 ) -> AsyncGenerator[bytes]:
     """SSE events for the client. [DONE] goes out only after a complete answer. A failure
     after the first byte can't change the 200, so it goes out as an error event in our
@@ -96,6 +127,7 @@ async def _relay(
     finally:
         # Also when the client leaves: the step ends, and the outcome stays "interrupted".
         ctx.timeline.add(LLM_STEP, upstream_start, error=ctx.upstream_error)
+        reservation.settle(used_tokens(ctx, generated=True))
     yield last
 
 
@@ -108,9 +140,19 @@ def _event(ctx: RequestContext, chunk: ChatCompletionChunk, send_usage: bool) ->
         ctx.completion_tokens = chunk.usage.completion_tokens
     if not chunk.choices:
         return _sse(chunk) if send_usage and chunk.usage is not None else None
-    if (reason := chunk.choices[0].finish_reason) is not None:
-        ctx.finish_reason = reason
+    choice = chunk.choices[0]
+    ctx.output_chars += _chars(choice.delta)
+    if choice.finish_reason is not None:
+        ctx.finish_reason = choice.finish_reason
     return _sse(chunk)
+
+
+def _chars(delta: Delta) -> int:
+    chars = len(delta.content or "")
+    for call in delta.tool_calls or ():
+        if call.function is not None:
+            chars += len(call.function.name or "") + len(call.function.arguments or "")
+    return chars
 
 
 def _sse(body: BaseModel) -> bytes:
