@@ -5,9 +5,10 @@ call, and output guardrails may call the provider again. So each step is an expl
 
     route (Topic 8) -> provider call (retries + fallback, Topic 9) -> log the call (Topic 6)
 
-Later topics add, in order: auth + limits + budgets (5, 7, 10) and input guardrails (12)
-before routing; a cache lookup (11) before the provider call; output guardrails (13), the
-cache write (11) and usage accounting (7, 10) after it.
+The app key is already checked (api/auth.py) when these run. Later topics add, in order:
+limits + budgets (7, 10) and input guardrails (12) before routing; a cache lookup (11) before
+the provider call; output guardrails (13), the cache write (11) and usage accounting (7, 10)
+after it.
 """
 
 from collections.abc import AsyncGenerator

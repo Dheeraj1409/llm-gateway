@@ -1,13 +1,17 @@
 """Test doubles, no network: httpx2.MockTransport answers adapters; FakeProvider is one."""
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from typing import Any
+from uuid import UUID
 
 import anyio
 import httpx2
 from fastapi import FastAPI
 
+from llm_gateway.auth import keys
+from llm_gateway.auth.keys import AppKey
+from llm_gateway.auth.store import KeyStore
 from llm_gateway.main import create_app
 from llm_gateway.providers.base import UpstreamError
 from llm_gateway.providers.registry import Providers
@@ -136,8 +140,37 @@ def stream_chunks(model: str) -> list[ChatCompletionChunk]:
     ]
 
 
-def gateway_app(provider: FakeProvider) -> FastAPI:
-    """The real app with `provider` as its only provider. The lifespan doesn't run."""
+TEST_KEY = keys.PREFIX + "t" * 43
+TEST_CALLER = AppKey(key_id=UUID(int=1), app_id="test-app")
+AUTH_HEADER = {"Authorization": f"Bearer {TEST_KEY}"}
+
+
+class FakeLookup:
+    """Stands in for the Postgres key lookup. Set `error` to make it fail."""
+
+    def __init__(self, table: Mapping[str, AppKey]) -> None:
+        self.table = {keys.digest(secret): key for secret, key in table.items()}
+        self.calls = 0
+        self.error: Exception | None = None
+        self.release: anyio.Event | None = None  # when set, each lookup waits for it
+
+    async def __call__(self, digest: bytes) -> AppKey | None:
+        self.calls += 1
+        if self.release is not None:
+            await self.release.wait()
+        if self.error is not None:
+            raise self.error
+        return self.table.get(digest)
+
+
+def key_store(lookup: FakeLookup | None = None, ttl_s: float = 3600) -> KeyStore:
+    return KeyStore(lookup or FakeLookup({TEST_KEY: TEST_CALLER}), ttl_s=ttl_s, timeout_s=1)
+
+
+def gateway_app(provider: FakeProvider, keys: KeyStore | None = None) -> FastAPI:
+    """The real app with `provider` as its only provider and TEST_KEY as its only key.
+    The lifespan doesn't run."""
     app = create_app()
     app.state.providers = Providers(chat={"ollama": provider}, embedding={"ollama": provider})
+    app.state.keys = keys or key_store()
     return app

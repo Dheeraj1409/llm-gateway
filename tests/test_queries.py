@@ -1,0 +1,75 @@
+"""The auth SQL against a real Postgres. Skipped unless TEST_DATABASE_URL names a throwaway
+database: every test drops and recreates the tables.
+
+    TEST_DATABASE_URL=postgresql+asyncpg://gateway:gateway@localhost:5433/gateway_test
+"""
+
+import os
+from collections.abc import AsyncGenerator
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from llm_gateway.auth import keys, queries
+from llm_gateway.db import metadata
+
+URL = os.environ.get("TEST_DATABASE_URL")
+pytestmark = [
+    pytest.mark.anyio,
+    pytest.mark.skipif(URL is None, reason="set TEST_DATABASE_URL to run Postgres tests"),
+]
+
+
+@pytest.fixture
+async def engine() -> AsyncGenerator[AsyncEngine]:
+    assert URL is not None
+    engine = create_async_engine(URL)
+    async with engine.begin() as conn:
+        await conn.run_sync(metadata.drop_all)
+        await conn.run_sync(metadata.create_all)
+    await queries.create_app(engine, "blog-writer")
+    yield engine
+    await engine.dispose()
+
+
+async def test_a_created_key_is_found_and_its_use_recorded(engine: AsyncEngine) -> None:
+    key_id, secret = await queries.create_key(engine, "blog-writer", "prod")
+    found = await queries.find_active_key(engine, keys.digest(secret))
+    assert found == keys.AppKey(key_id=key_id, app_id="blog-writer")
+    [info] = await queries.list_keys(engine)
+    assert info.last_used_at is not None and info.prefix == secret[:12]
+
+
+async def test_a_revoked_key_is_not_found(engine: AsyncEngine) -> None:
+    key_id, secret = await queries.create_key(engine, "blog-writer", "prod")
+    assert await queries.revoke_key(engine, key_id)
+    assert not await queries.revoke_key(engine, key_id)  # already revoked
+    assert await queries.find_active_key(engine, keys.digest(secret)) is None
+
+
+async def test_unknown_keys_are_not_found(engine: AsyncEngine) -> None:
+    assert await queries.find_active_key(engine, keys.digest(keys.generate().secret)) is None
+    assert not await queries.revoke_key(engine, uuid4())
+
+
+async def test_an_app_can_hold_several_keys_for_rotation(engine: AsyncEngine) -> None:
+    await queries.create_app(engine, "careerpilot")
+    _, old = await queries.create_key(engine, "blog-writer", "old")
+    _, new = await queries.create_key(engine, "blog-writer", "new")
+    await queries.create_key(engine, "careerpilot", "prod")
+    for secret in (old, new):
+        assert await queries.find_active_key(engine, keys.digest(secret)) is not None
+    assert [k.name for k in await queries.list_keys(engine, "blog-writer")] == ["old", "new"]
+
+
+@pytest.mark.parametrize("app_id", ["blog-writer", "Blog Writer", "-x", ""])
+async def test_app_ids_are_unique_slugs(engine: AsyncEngine, app_id: str) -> None:
+    with pytest.raises(IntegrityError):
+        await queries.create_app(engine, app_id)
+
+
+async def test_a_key_needs_an_existing_app(engine: AsyncEngine) -> None:
+    with pytest.raises(IntegrityError):
+        await queries.create_key(engine, "nope", "prod")

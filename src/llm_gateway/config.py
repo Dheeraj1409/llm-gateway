@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     database_url: SecretStr
     redis_url: SecretStr
 
+    # A revoked key keeps working for up to this long; see auth/store.py.
+    auth_cache_ttl_s: float = 30.0
+    auth_lookup_timeout_s: float = 1.0
+
     ollama_base_url: str = "http://localhost:11434/v1"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     gemini_api_key: SecretStr | None = None  # Gemini is only enabled when set

@@ -9,6 +9,8 @@ from pydantic import BaseModel
 from pydantic_core import to_json
 from starlette.types import Receive, Scope, Send
 
+from llm_gateway.api.auth import Caller
+from llm_gateway.auth.keys import AppKey
 from llm_gateway.pipeline import chat
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.pipeline.embeddings import embed
@@ -20,8 +22,10 @@ router = APIRouter(prefix="/v1", tags=["v1"])
 
 
 @router.post("/chat/completions", response_model=ChatCompletion)
-async def chat_completions(body: ChatCompletionRequest, request: Request) -> Response:
-    ctx = _context(request, "chat", body.model, body.gateway, stream=body.stream)
+async def chat_completions(
+    body: ChatCompletionRequest, request: Request, caller: Caller
+) -> Response:
+    ctx = _context(request, caller, "chat", body.model, body.gateway, stream=body.stream)
     providers = request.app.state.providers
     if body.stream:
         return EventStreamResponse(await chat.open_stream(ctx, body, providers))
@@ -29,8 +33,8 @@ async def chat_completions(body: ChatCompletionRequest, request: Request) -> Res
 
 
 @router.post("/embeddings", response_model=EmbeddingResponse)
-async def embeddings(body: EmbeddingRequest, request: Request) -> Response:
-    ctx = _context(request, "embeddings", body.model, body.gateway)
+async def embeddings(body: EmbeddingRequest, request: Request, caller: Caller) -> Response:
+    ctx = _context(request, caller, "embeddings", body.model, body.gateway)
     return _json(await embed(ctx, body, request.app.state.providers))
 
 
@@ -54,6 +58,7 @@ class EventStreamResponse(StreamingResponse):
 
 def _context(
     request: Request,
+    caller: AppKey,
     endpoint: Literal["chat", "embeddings"],
     model: str,
     gateway: GatewayOptions,
@@ -65,6 +70,7 @@ def _context(
         started=request.state.started,
         endpoint=endpoint,
         requested_model=model,
+        app_id=caller.app_id,
         user_id=gateway.user_id,
         feature=gateway.feature,
         stream=stream,

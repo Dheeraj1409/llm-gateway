@@ -19,6 +19,7 @@ class RequestContext:
     started: float  # perf_counter() when the request reached the gateway
     endpoint: Literal["chat", "embeddings"]
     requested_model: str  # as sent: a tier alias or a concrete id
+    app_id: str
     user_id: str
     feature: str
     stream: bool = False
@@ -53,6 +54,7 @@ class RequestContext:
             provider=self.provider,
             model=self.model,
             stream=self.stream,
+            app_id=self.app_id,
             user_id=self.user_id,
             feature=self.feature,
             outcome=self.outcome,

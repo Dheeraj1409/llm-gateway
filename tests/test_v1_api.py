@@ -7,7 +7,7 @@ from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
 from llm_gateway.providers.base import UpstreamError
-from tests.fakes import FakeProvider, gateway_app
+from tests.fakes import AUTH_HEADER, TEST_KEY, FakeProvider, gateway_app
 
 GATEWAY = {"gateway": {"user_id": "u1"}}
 MESSAGES: list[ChatCompletionMessageParam] = [{"role": "user", "content": "hi"}]
@@ -21,12 +21,14 @@ def fake() -> FakeProvider:
 
 @pytest.fixture
 def http(fake: FakeProvider) -> TestClient:
-    return TestClient(gateway_app(fake))
+    return TestClient(gateway_app(fake), headers=AUTH_HEADER)
 
 
 @pytest.fixture
 def sdk(http: TestClient) -> OpenAI:
-    return OpenAI(base_url="http://testserver/v1", api_key="-", http_client=http, max_retries=0)
+    return OpenAI(
+        base_url="http://testserver/v1", api_key=TEST_KEY, http_client=http, max_retries=0
+    )
 
 
 def test_chat_completion(sdk: OpenAI, fake: FakeProvider) -> None:

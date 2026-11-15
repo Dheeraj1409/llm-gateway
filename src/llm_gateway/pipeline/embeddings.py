@@ -1,4 +1,4 @@
-"""The embeddings pipeline: route, then one provider call. Later topics add auth, limits and
+"""The embeddings pipeline: route, then one provider call. Later topics add limits and
 budgets in front, as for chat. No cache, guardrails or fallback across models: see the router."""
 
 from llm_gateway.errors import from_upstream

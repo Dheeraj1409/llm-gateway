@@ -13,7 +13,8 @@ Translation, OpenAI -> Gemini:
   fallback mixes histories there is no telling which ids Gemini issued.
 - Gemini 3+ rejects a replayed function call without its thought signature, and our contract
   has no field to carry one. Every replayed call gets Google's documented bypass value.
-  TODO(Topic 5): keep real signatures in Redis by tool-call id; bypass only on a miss.
+  TODO(after the live smoke test): keep real signatures in Redis by tool-call id; bypass
+  only on a miss.
 """
 
 import time

@@ -1,0 +1,77 @@
+"""SQL for apps and their keys: the lookup the gateway runs, and the writes the admin tools run."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from llm_gateway.auth import keys
+from llm_gateway.auth.keys import AppKey
+from llm_gateway.db import app_keys, apps
+
+
+async def find_active_key(engine: AsyncEngine, digest: bytes) -> AppKey | None:
+    """The key with this hash, unless revoked. Records the use in the same round trip."""
+    stmt = (
+        update(app_keys)
+        .where(app_keys.c.key_hash == digest, app_keys.c.revoked_at.is_(None))
+        .values(last_used_at=func.now())
+        .returning(app_keys.c.id, app_keys.c.app_id)
+    )
+    async with engine.begin() as conn:
+        row = (await conn.execute(stmt)).one_or_none()
+    return None if row is None else AppKey(key_id=row.id, app_id=row.app_id)
+
+
+async def create_app(engine: AsyncEngine, app_id: str) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(insert(apps).values(id=app_id))
+
+
+async def create_key(engine: AsyncEngine, app_id: str, name: str) -> tuple[UUID, str]:
+    """Returns the key's id and its secret, which exists nowhere else afterwards."""
+    new = keys.generate()
+    stmt = (
+        insert(app_keys)
+        .values(app_id=app_id, key_hash=new.digest, prefix=new.prefix, name=name)
+        .returning(app_keys.c.id)
+    )
+    async with engine.begin() as conn:
+        key_id = (await conn.execute(stmt)).scalar_one()
+    return key_id, new.secret
+
+
+async def revoke_key(engine: AsyncEngine, key_id: UUID) -> bool:
+    """False if there is no such key or it was already revoked."""
+    stmt = (
+        update(app_keys)
+        .where(app_keys.c.id == key_id, app_keys.c.revoked_at.is_(None))
+        .values(revoked_at=func.now())
+    )
+    async with engine.begin() as conn:
+        return (await conn.execute(stmt)).rowcount == 1
+
+
+@dataclass(frozen=True, slots=True)
+class KeyInfo:
+    id: UUID
+    app_id: str
+    prefix: str
+    name: str
+    created_at: datetime
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+
+
+async def list_keys(engine: AsyncEngine, app_id: str | None = None) -> list[KeyInfo]:
+    c = app_keys.c
+    stmt = select(
+        c.id, c.app_id, c.prefix, c.name, c.created_at, c.last_used_at, c.revoked_at
+    ).order_by(c.app_id, c.created_at)
+    if app_id is not None:
+        stmt = stmt.where(c.app_id == app_id)
+    async with engine.connect() as conn:
+        rows = (await conn.execute(stmt)).all()
+    return [KeyInfo(*row) for row in rows]

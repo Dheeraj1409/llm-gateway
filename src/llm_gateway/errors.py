@@ -63,6 +63,9 @@ class AuthenticationError(GatewayError):
     error_type = "authentication_error"
     default_code = "invalid_api_key"
 
+    def headers(self) -> dict[str, str]:
+        return {"WWW-Authenticate": "Bearer"}  # required on a 401 (RFC 9110)
+
 
 class NotFoundError(GatewayError):
     status_code = 404
@@ -93,6 +96,13 @@ class BudgetExceededError(GatewayError):
 
     def headers(self) -> dict[str, str]:
         return {"x-should-retry": "false"}
+
+
+class ServiceUnavailableError(GatewayError):
+    """A store the gateway itself depends on is down. Transient, so the SDK's retry is welcome."""
+
+    status_code = 503
+    default_code = "service_unavailable"
 
 
 class ProviderError(GatewayError):
