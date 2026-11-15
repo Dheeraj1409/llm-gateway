@@ -8,7 +8,6 @@ carries `x-should-retry: false`.
 
 from collections.abc import Mapping
 
-import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -16,8 +15,6 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
 from llm_gateway.providers.base import UpstreamError
-
-log = structlog.get_logger()
 
 
 class ErrorBody(BaseModel):
@@ -152,9 +149,11 @@ def _json(status_code: int, body: ErrorResponse, headers: Mapping[str, str] | No
     return JSONResponse(status_code=status_code, content=body.model_dump(), headers=headers)
 
 
-async def _gateway_error(_: Request, exc: Exception) -> JSONResponse:
+async def _gateway_error(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, GatewayError)
-    return _json(exc.status_code, exc.to_body(), exc.headers())
+    body = exc.to_body()
+    request.state.error = body.error  # for the request's log line and metrics
+    return _json(exc.status_code, body, exc.headers())
 
 
 async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
@@ -171,23 +170,24 @@ async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
     return await _gateway_error(request, error)
 
 
-async def _http_error(_: Request, exc: Exception) -> JSONResponse:
+async def _http_error(request: Request, exc: Exception) -> JSONResponse:
     """Starlette's own errors, e.g. 404 for an unknown path or 405 for a wrong method."""
     assert isinstance(exc, HTTPException)
     error_type = "invalid_request_error" if exc.status_code < 500 else "server_error"
     body = ErrorResponse(error=ErrorBody(message=str(exc.detail), type=error_type))
+    request.state.error = body.error
     return _json(exc.status_code, body, exc.headers)
 
 
-async def _unhandled_error(_: Request, exc: Exception) -> JSONResponse:
-    """A bug. The client gets a generic message; the details stay in our logs."""
-    log.error("unhandled_error", exc_info=exc)
-    body = ErrorResponse(error=ErrorBody(message="internal server error", type="server_error"))
-    return _json(500, body, None)
+# What the client gets for a bug: the details stay in our logs. Sent by the middleware
+# (observability/middleware.py), which catches unhandled errors so the 500 carries the
+# X-Request-Id and the traceback is logged once.
+INTERNAL_ERROR = ErrorResponse(
+    error=ErrorBody(message="internal server error", type="server_error")
+)
 
 
 def install_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(GatewayError, _gateway_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
     app.add_exception_handler(HTTPException, _http_error)
-    app.add_exception_handler(Exception, _unhandled_error)

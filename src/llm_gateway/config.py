@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     provider_connect_timeout_s: float = 5.0
     provider_read_timeout_s: float = 60.0
     provider_max_connections: int = 500  # per provider; see providers/http.py
+
+    # Traces go out over OTLP/HTTP only when the endpoint is set. See .env.example for Langfuse.
+    otlp_traces_endpoint: str | None = None
+    otlp_traces_headers: SecretStr | None = None  # "k1=v1,k2=v2", e.g. the auth header
+    trace_sample_ratio: float = Field(default=1.0, ge=0, le=1)
 
 
 @lru_cache

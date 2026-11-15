@@ -9,12 +9,14 @@ from llm_gateway.errors import (
     install_error_handlers,
 )
 from llm_gateway.main import app as gateway_app
+from llm_gateway.observability.middleware import ObservabilityMiddleware
 from llm_gateway.providers.base import UpstreamError, UpstreamErrorKind
 from llm_gateway.schemas.chat import ChatCompletionRequest
 
 
 def make_app() -> FastAPI:
     app = FastAPI()
+    app.add_middleware(ObservabilityMiddleware)
     install_error_handlers(app)
 
     @app.post("/chat")
@@ -101,6 +103,7 @@ def test_unhandled_error_hides_details() -> None:
         "code": None,
     }
     assert "password" not in response.text
+    assert len(response.headers["x-request-id"]) == 32
 
 
 def test_gateway_app_returns_unknown_paths_in_openai_shape() -> None:

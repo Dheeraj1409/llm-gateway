@@ -12,7 +12,10 @@ from llm_gateway.auth.store import KeyStore
 from llm_gateway.config import get_settings
 from llm_gateway.db import make_engine
 from llm_gateway.errors import install_error_handlers
-from llm_gateway.observability.logging import RequestLoggingMiddleware, setup_logging
+from llm_gateway.observability import metrics
+from llm_gateway.observability.logging import setup_logging
+from llm_gateway.observability.middleware import ObservabilityMiddleware
+from llm_gateway.observability.tracing import setup_tracing
 from llm_gateway.providers.registry import build_providers
 
 log = structlog.get_logger()
@@ -22,6 +25,7 @@ log = structlog.get_logger()
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """Create shared clients once per process; every request reuses their connection pools."""
     settings = get_settings()
+    tracer_provider = setup_tracing(settings)
     app.state.db = make_engine(settings)
     app.state.redis = Redis.from_url(settings.redis_url.get_secret_value())
     app.state.providers = build_providers(settings)
@@ -30,7 +34,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         ttl_s=settings.auth_cache_ttl_s,
         timeout_s=settings.auth_lookup_timeout_s,
     )
-    log.info("startup", providers=sorted(app.state.providers.chat))
+    log.info(
+        "startup", providers=sorted(app.state.providers.chat), tracing=tracer_provider is not None
+    )
     try:
         yield
     finally:
@@ -38,6 +44,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await app.state.keys.drain()
         await app.state.redis.aclose()
         await app.state.db.dispose()
+        if tracer_provider is not None:
+            tracer_provider.shutdown()  # sends the spans still queued
         log.info("shutdown")
 
 
@@ -45,10 +53,17 @@ def create_app() -> FastAPI:
     settings = get_settings()
     setup_logging(settings.log_level, settings.log_json)
 
-    app = FastAPI(title="LLM Gateway", lifespan=lifespan)
-    app.add_middleware(RequestLoggingMiddleware)
+    app = FastAPI(
+        title="LLM Gateway",
+        lifespan=lifespan,
+        # Our middleware builds each request's trace and metrics. FastAPI's own OpenTelemetry
+        # support turns on with any global tracer provider and would add a second root span.
+        telemetry={"tracing": False, "metrics": False, "logs": False, "auto_configure": False},
+    )
+    app.add_middleware(ObservabilityMiddleware)
     install_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(metrics.router)
     app.include_router(v1.router)
     return app
 

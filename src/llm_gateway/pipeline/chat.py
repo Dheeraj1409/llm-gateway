@@ -3,12 +3,13 @@
 The steps don't share an interface: a cache hit skips the rest, retries wrap only the provider
 call, and output guardrails may call the provider again. So each step is an explicit call:
 
-    route (Topic 8) -> provider call (retries + fallback, Topic 9) -> log the call (Topic 6)
+    route (Topic 8) -> provider call (retries + fallback, Topic 9)
 
 The app key is already checked (api/auth.py) when these run. Later topics add, in order:
 limits + budgets (7, 10) and input guardrails (12) before routing; a cache lookup (11) before
 the provider call; output guardrails (13), the cache write (11) and usage accounting (7, 10)
-after it.
+after it. Each step records its time on ctx.timeline; the middleware logs the request and
+builds its metrics and trace once the response is sent.
 """
 
 from collections.abc import AsyncGenerator
@@ -18,6 +19,7 @@ from pydantic import BaseModel
 from pydantic_core import to_json
 
 from llm_gateway.errors import from_upstream
+from llm_gateway.observability.timeline import LLM_STEP, Timeline
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.pipeline.router import chat_route
 from llm_gateway.providers.base import ChatProvider, UpstreamError
@@ -31,19 +33,20 @@ async def complete(
     ctx: RequestContext, req: ChatCompletionRequest, providers: Providers
 ) -> ChatCompletion:
     provider, model = _route(ctx, req, providers)
+    start = Timeline.now()
     try:
         reply = await provider.chat(req, model)
-        reply.id = ctx.completion_id
-        ctx.prompt_tokens = reply.usage.prompt_tokens
-        ctx.completion_tokens = reply.usage.completion_tokens
-        ctx.finish_reason = reply.choices[0].finish_reason
-        ctx.outcome = "ok"
-        return reply
     except UpstreamError as e:
-        ctx.fail(str(e))
+        ctx.fail(e)
         raise from_upstream(e) from e
     finally:
-        ctx.log_finished()
+        ctx.timeline.add(LLM_STEP, start, error=ctx.upstream_error)
+    reply.id = ctx.completion_id
+    ctx.prompt_tokens = reply.usage.prompt_tokens
+    ctx.completion_tokens = reply.usage.completion_tokens
+    ctx.finish_reason = reply.choices[0].finish_reason
+    ctx.outcome = "ok"
+    return reply
 
 
 async def open_stream(
@@ -53,17 +56,17 @@ async def open_stream(
     reads the body, so this wait is what lets a failure up to the first chunk still be an
     ordinary HTTP error. Topic 9 retries and falls back around this call."""
     provider, model = _route(ctx, req, providers)
+    start = Timeline.now()
     chunks = provider.chat_stream(req, model)
     try:
         first = await anext(chunks, None)
         if first is None:
             raise UpstreamError(provider.name, "bad_response", "stream ended before any chunk")
     except UpstreamError as e:
-        ctx.fail(str(e))
-        ctx.log_finished()
+        ctx.fail(e)
+        ctx.timeline.add(LLM_STEP, start, error=e.kind)
         raise from_upstream(e) from e
-    ctx.ttft_ms = ctx.elapsed_ms()
-    return _relay(ctx, req, chunks, first)
+    return _relay(ctx, req, chunks, first, start)
 
 
 async def _relay(
@@ -71,12 +74,14 @@ async def _relay(
     req: ChatCompletionRequest,
     chunks: AsyncGenerator[ChatCompletionChunk],
     first: ChatCompletionChunk,
+    upstream_start: int,
 ) -> AsyncGenerator[bytes]:
     """SSE events for the client. [DONE] goes out only after a complete answer. A failure
     after the first byte can't change the 200, so it goes out as an error event in our
     envelope, which the OpenAI SDK raises as APIError. If the client leaves, closing this
     generator closes `chunks`, which drops the upstream connection and stops generation."""
     send_usage = req.stream_options is not None and req.stream_options.include_usage
+    last = DONE
     try:
         async with aclosing(chunks):
             if event := _event(ctx, first, send_usage):
@@ -85,12 +90,13 @@ async def _relay(
                 if event := _event(ctx, chunk, send_usage):
                     yield event
         ctx.outcome = "ok"
-        yield DONE
     except UpstreamError as e:
-        ctx.fail(str(e))
-        yield _sse(from_upstream(e).to_body())
+        ctx.fail(e)
+        last = _sse(from_upstream(e).to_body())
     finally:
-        ctx.log_finished()
+        # Also when the client leaves: the step ends, and the outcome stays "interrupted".
+        ctx.timeline.add(LLM_STEP, upstream_start, error=ctx.upstream_error)
+    yield last
 
 
 def _event(ctx: RequestContext, chunk: ChatCompletionChunk, send_usage: bool) -> bytes | None:
@@ -114,6 +120,7 @@ def _sse(body: BaseModel) -> bytes:
 def _route(
     ctx: RequestContext, req: ChatCompletionRequest, providers: Providers
 ) -> tuple[ChatProvider, str]:
-    route = chat_route(req.model)
+    with ctx.timeline.step("route"):
+        route = chat_route(req.model)
     ctx.provider, ctx.model = route.provider, route.model
     return providers.chat[route.provider], route.model

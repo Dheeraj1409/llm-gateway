@@ -1,7 +1,6 @@
 """Streaming at the ASGI level, where a client disconnect can be simulated."""
 
 import json
-import time
 from collections.abc import AsyncGenerator
 
 import anyio
@@ -9,6 +8,7 @@ import pytest
 from starlette.types import Message, Scope
 
 from llm_gateway.api.v1 import EventStreamResponse
+from llm_gateway.observability.timeline import Timeline
 from llm_gateway.pipeline import chat
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.providers.registry import Providers
@@ -95,9 +95,7 @@ async def test_event_stream_response_closes_its_body_when_a_write_fails() -> Non
 async def test_closing_the_relay_early_closes_the_upstream_stream() -> None:
     fake = FakeProvider()
     providers = Providers(chat={"ollama": fake}, embedding={})
-    ctx = RequestContext(
-        "rid", time.perf_counter(), "chat", "standard", "test-app", "u1", "default"
-    )
+    ctx = RequestContext("rid", Timeline(), "chat", "standard", "test-app", "u1", "default")
     events = await chat.open_stream(ctx, chat_request(stream=True), providers)
     await anext(events)
     await events.aclose()  # what the response does when the client leaves mid-write

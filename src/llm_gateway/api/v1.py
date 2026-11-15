@@ -65,9 +65,9 @@ def _context(
     *,
     stream: bool = False,
 ) -> RequestContext:
-    return RequestContext(
+    ctx = RequestContext(
         request_id=request.state.request_id,
-        started=request.state.started,
+        timeline=request.state.timeline,
         endpoint=endpoint,
         requested_model=model,
         app_id=caller.app_id,
@@ -75,6 +75,8 @@ def _context(
         feature=gateway.feature,
         stream=stream,
     )
+    request.state.ctx = ctx  # read back by the middleware when the request ends
+    return ctx
 
 
 def _json(body: BaseModel) -> Response:

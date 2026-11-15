@@ -1,71 +1,78 @@
-import time
-import uuid
+from typing import Any
 
 import structlog
-from starlette.datastructures import MutableHeaders
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from llm_gateway.observability.exchange import Exchange
+from llm_gateway.observability.timeline import LLM_STEP, READ_BODY_STEP, ms
 
 log = structlog.get_logger()
 
+# One list for the life of the process: loggers cache a reference to it on first use, so
+# reconfiguring fills it in place rather than replacing it.
+_processors: list[structlog.typing.Processor] = []
+
 
 def setup_logging(level: str, json_logs: bool) -> None:
-    processors: list[structlog.typing.Processor] = [
+    _processors[:] = [
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
     ]
     if json_logs:
-        processors += [structlog.processors.dict_tracebacks, structlog.processors.JSONRenderer()]
+        _processors.extend(
+            [structlog.processors.dict_tracebacks, structlog.processors.JSONRenderer()]
+        )
     else:
-        processors.append(structlog.dev.ConsoleRenderer())
+        _processors.append(structlog.dev.ConsoleRenderer())
 
     structlog.configure(
-        processors=processors,
+        processors=_processors,
         wrapper_class=structlog.make_filtering_bound_logger(level),
         cache_logger_on_first_use=True,
     )
 
 
-class RequestLoggingMiddleware:
-    """Gives every request an id (bound to all its log lines and returned as X-Request-Id)
-    and writes one log line when the request finishes.
-
-    Pure ASGI rather than BaseHTTPMiddleware so streaming responses pass through untouched.
-    """
-
-    def __init__(self, app: ASGIApp) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-
-        start = time.perf_counter()
-        request_id = uuid.uuid4().hex
-        structlog.contextvars.clear_contextvars()
-        structlog.contextvars.bind_contextvars(request_id=request_id)
-        # Read by the pipeline as request.state.request_id / .started.
-        state = scope.setdefault("state", {})
-        state["request_id"] = request_id
-        state["started"] = start
-
-        status = 500
-
-        async def send_with_request_id(message: Message) -> None:
-            nonlocal status
-            if message["type"] == "http.response.start":
-                status = message["status"]
-                MutableHeaders(scope=message).append("X-Request-Id", request_id)
-            await send(message)
-
-        try:
-            await self.app(scope, receive, send_with_request_id)
-        finally:
-            log.info(
-                "request",
-                method=scope["method"],
-                path=scope["path"],
-                status=status,
-                duration_ms=round((time.perf_counter() - start) * 1000, 2),
-            )
+def log_request(x: Exchange, trace_id: str | None) -> None:
+    """The request's one log line. request_id, app_id and key_id come from contextvars."""
+    t = x.timeline
+    fields: dict[str, Any] = {
+        "method": x.method,
+        "path": x.path,
+        "status": x.status,
+        "duration_ms": ms(t.duration_ns()),
+    }
+    if trace_id is not None:
+        fields["trace_id"] = trace_id
+    if x.error is not None:
+        fields |= {"error_type": x.error.type, "error_code": x.error.code}
+        if x.error.param is not None:
+            fields["error_param"] = x.error.param
+    if (ctx := x.ctx) is not None:
+        fields |= {
+            "endpoint": ctx.endpoint,
+            "requested_model": ctx.requested_model,
+            "stream": ctx.stream,
+            "user_id": ctx.user_id,
+            "feature": ctx.feature,
+        }
+    if (ctx := x.routed) is not None:
+        fields |= {
+            "provider": ctx.provider,
+            "model": ctx.model,
+            "outcome": ctx.outcome,
+            "upstream_error": ctx.upstream_error,
+            "upstream_detail": ctx.upstream_detail,
+            "finish_reason": ctx.finish_reason,
+            "prompt_tokens": ctx.prompt_tokens,
+            "completion_tokens": ctx.completion_tokens,
+            # duration_ms = read_body_ms + upstream_ms + overhead_ms
+            "read_body_ms": ms(t.step_ns(READ_BODY_STEP)),
+            "upstream_ms": ms(t.step_ns(LLM_STEP)),
+            "overhead_ms": ms(t.overhead_ns()),
+        }
+        if ctx.stream and (ttft := t.ttft_ns()) is not None:
+            fields["ttft_ms"] = ms(ttft)
+    if x.status is None or x.status >= 500:
+        log.warning("request", **fields)
+    else:
+        log.info("request", **fields)
