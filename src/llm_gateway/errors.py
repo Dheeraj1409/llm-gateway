@@ -1,0 +1,160 @@
+"""Every error leaves the gateway in OpenAI's envelope: {"error": {message, type, param, code}}.
+
+The OpenAI SDK picks its exception class from the HTTP status (400 BadRequestError,
+401 AuthenticationError, 404 NotFoundError, 429 RateLimitError, 5xx InternalServerError)
+and reads `error.message`. It retries 408/409/429/5xx on its own unless the response
+carries `x-should-retry: false`.
+"""
+
+from collections.abc import Mapping
+
+import structlog
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from starlette.exceptions import HTTPException
+
+log = structlog.get_logger()
+
+
+class ErrorBody(BaseModel):
+    message: str
+    type: str  # groups errors: one value per error class below
+    param: str | None = None  # the request field at fault, e.g. "messages.0.content"
+    code: str | None = None  # the specific reason, for clients that branch on it
+
+
+class ErrorResponse(BaseModel):
+    error: ErrorBody
+
+
+class GatewayError(Exception):
+    status_code = 500
+    error_type = "server_error"
+    default_code: str | None = None
+
+    def __init__(self, message: str, *, param: str | None = None, code: str | None = None):
+        super().__init__(message)
+        self.message = message
+        self.param = param
+        self.code = code or self.default_code
+
+    def headers(self) -> dict[str, str]:
+        return {}
+
+    def to_body(self) -> ErrorResponse:
+        return ErrorResponse(
+            error=ErrorBody(
+                message=self.message, type=self.error_type, param=self.param, code=self.code
+            )
+        )
+
+
+class InvalidRequestError(GatewayError):
+    status_code = 400
+    error_type = "invalid_request_error"
+
+
+class AuthenticationError(GatewayError):
+    status_code = 401
+    error_type = "authentication_error"
+    default_code = "invalid_api_key"
+
+
+class NotFoundError(GatewayError):
+    status_code = 404
+    error_type = "not_found_error"
+
+
+class RateLimitError(GatewayError):
+    """Retrying after `retry_after_s` will work, so the SDK's automatic retry is welcome."""
+
+    status_code = 429
+    error_type = "rate_limit_error"
+    default_code = "rate_limit_exceeded"
+
+    def __init__(self, message: str, *, retry_after_s: int):
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+    def headers(self) -> dict[str, str]:
+        return {"Retry-After": str(self.retry_after_s)}
+
+
+class BudgetExceededError(GatewayError):
+    """Retrying cannot help until the budget period resets, so tell the SDK not to retry."""
+
+    status_code = 429
+    error_type = "budget_error"
+    default_code = "budget_exceeded"
+
+    def headers(self) -> dict[str, str]:
+        return {"x-should-retry": "false"}
+
+
+class ProviderError(GatewayError):
+    """The provider failed after all retries and fallbacks. The message is ours: the
+    provider's own error body is never forwarded, since its shape differs per provider and
+    it can contain our account details."""
+
+    status_code = 502
+    error_type = "provider_error"
+    default_code = "provider_error"
+
+
+class ProviderUnavailableError(ProviderError):
+    """No healthy provider for the requested model (e.g. every circuit breaker is open)."""
+
+    status_code = 503
+    default_code = "provider_unavailable"
+
+
+class ProviderTimeoutError(ProviderError):
+    status_code = 504
+    default_code = "provider_timeout"
+
+
+def _json(status_code: int, body: ErrorResponse, headers: Mapping[str, str] | None) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content=body.model_dump(), headers=headers)
+
+
+async def _gateway_error(_: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, GatewayError)
+    return _json(exc.status_code, exc.to_body(), exc.headers())
+
+
+async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
+    """FastAPI's default is 422 with {"detail": [...]}. OpenAI answers a bad request with 400
+    in its envelope, and reports one error naming the field."""
+    assert isinstance(exc, RequestValidationError)
+    first = exc.errors()[0]
+    if first["type"] == "json_invalid":
+        error = InvalidRequestError("request body is not valid JSON")
+    else:
+        param = ".".join(str(part) for part in first["loc"][1:]) or None  # [0] is "body"
+        message = first["msg"].removeprefix("Value error, ")
+        error = InvalidRequestError(f"{param or 'body'}: {message}", param=param)
+    return await _gateway_error(request, error)
+
+
+async def _http_error(_: Request, exc: Exception) -> JSONResponse:
+    """Starlette's own errors, e.g. 404 for an unknown path or 405 for a wrong method."""
+    assert isinstance(exc, HTTPException)
+    error_type = "invalid_request_error" if exc.status_code < 500 else "server_error"
+    body = ErrorResponse(error=ErrorBody(message=str(exc.detail), type=error_type))
+    return _json(exc.status_code, body, exc.headers)
+
+
+async def _unhandled_error(_: Request, exc: Exception) -> JSONResponse:
+    """A bug. The client gets a generic message; the details stay in our logs."""
+    log.error("unhandled_error", exc_info=exc)
+    body = ErrorResponse(error=ErrorBody(message="internal server error", type="server_error"))
+    return _json(500, body, None)
+
+
+def install_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(GatewayError, _gateway_error)
+    app.add_exception_handler(RequestValidationError, _validation_error)
+    app.add_exception_handler(HTTPException, _http_error)
+    app.add_exception_handler(Exception, _unhandled_error)

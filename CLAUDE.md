@@ -23,7 +23,7 @@ Act as a senior AI/backend engineer and mentor throughout this project. If you d
 1. **Auth & limits** — validate app key + user id; enforce RPM/TPM rate limits and daily/monthly budgets. Refuse with a clear reason if over limit.
 2. **Input guardrails** — mask PII (phone, email, Aadhaar/PAN); detect and block prompt injection and disallowed requests. Restore masked values in the response if the app is allowed to see them.
 3. **Semantic cache** — embed the request and check Redis vector index for a close-enough prior answer. On hit, return immediately (no model call). Cache is per-app, never cross-user; tool calls and high-temperature requests are not cached by default.
-4. **Router** — pick model + provider based on quality tier (cheap / balanced / best), feature routing rules, and live provider health. Support traffic splits for A/B experiments.
+4. **Router** — pick model + provider based on quality tier (lite / standard / pro / reasoning), feature routing rules, and live provider health. Support traffic splits for A/B experiments.
 5. **Provider call** — call the chosen provider via our own async httpx adapter. Stream the response token by token.
 6. **Retries & circuit breaker** — on error or timeout, retry with exponential back-off, then fall back to the next model in the same tier. A provider that keeps failing is removed from rotation temporarily.
 7. **Output guardrails** — scan the response for leaked PII or format violations. If the app required structured output and got free text, re-prompt once automatically.
@@ -59,7 +59,11 @@ Act as a senior AI/backend engineer and mentor throughout this project. If you d
 | Structured logging | structlog |
 | Ops metrics | Prometheus + Grafana + OpenTelemetry |
 | LLM traces | Langfuse |
-| API contract | OpenAI-compatible (pending user confirmation) |
+| API contract | OpenAI-compatible: `/v1/chat/completions` + `/v1/embeddings` (not the Responses API) |
+| Model tiers | `model` is a tier alias (`lite` cost+latency, `standard` default, `pro` quality, `reasoning` accuracy) or a concrete model id |
+| Gateway-only fields | In the body under `gateway`: `user_id` (required), `feature` (slug, default `"default"`); app key in `Authorization: Bearer` |
+| Request fields | Explicit allowlist; anything else is a 400. Optional fields stay unset and are not forwarded |
+| Errors | OpenAI envelope `{"error": {message, type, param, code}}`; validation is 400; budget 429 sends `x-should-retry: false` |
 
 Do not re-litigate these unless I explicitly reopen them.
 

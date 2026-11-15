@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from llm_gateway.api import health
 from llm_gateway.config import get_settings
+from llm_gateway.errors import install_error_handlers
 from llm_gateway.observability.logging import RequestLoggingMiddleware, setup_logging
 
 log = structlog.get_logger()
@@ -34,6 +35,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="LLM Gateway", lifespan=lifespan)
     app.add_middleware(RequestLoggingMiddleware)
+    install_error_handlers(app)
     app.include_router(health.router)
     return app
 
