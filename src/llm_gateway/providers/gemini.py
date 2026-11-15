@@ -18,7 +18,7 @@ Translation, OpenAI -> Gemini:
 
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx2
@@ -109,7 +109,7 @@ class GeminiAdapter:
 
     async def chat_stream(
         self, req: ChatCompletionRequest, model: str
-    ) -> AsyncIterator[ChatCompletionChunk]:
+    ) -> AsyncGenerator[ChatCompletionChunk]:
         body = to_json(build_body(req))
         stream = _Stream(self.name, model)
         async with (

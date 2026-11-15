@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
+from llm_gateway.providers.base import UpstreamError
+
 log = structlog.get_logger()
 
 
@@ -113,6 +115,27 @@ class ProviderUnavailableError(ProviderError):
 class ProviderTimeoutError(ProviderError):
     status_code = 504
     default_code = "provider_timeout"
+
+
+def from_upstream(error: UpstreamError) -> GatewayError:
+    """What the client sees once a provider has failed (in Topic 9: after retries and fallbacks)."""
+    match error.kind:
+        case "timeout":
+            return ProviderTimeoutError("the model provider timed out")
+        case "rate_limited":
+            # Our provider account hit its limit, not the client. A 429 would read as "you are
+            # over your rate limit" and blur with our own limits; a 503 is still retried.
+            return ProviderUnavailableError("the model provider is at capacity; retry shortly")
+        case "bad_request":
+            # Our validation passed, so the input is beyond what the provider takes (context
+            # length, a schema feature) or our translation is wrong. Retrying fixes neither,
+            # and a 400 stops the SDK retrying. A spike in this code means a translation bug.
+            return InvalidRequestError(
+                "the model provider rejected the request", code="provider_rejected_request"
+            )
+        case "auth" | "not_found" | "server" | "connection" | "bad_response":
+            # auth and not_found mean our key or catalog is wrong, never the client's request.
+            return ProviderError("the model provider failed")
 
 
 def _json(status_code: int, body: ErrorResponse, headers: Mapping[str, str] | None) -> JSONResponse:

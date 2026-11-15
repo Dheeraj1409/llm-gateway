@@ -5,7 +5,7 @@ model: the router has already resolved `model` to a concrete id. It never reads 
 (still the tier alias) or `req.gateway` (meaningless to a provider).
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Literal, Protocol
 
 from llm_gateway.schemas.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionRequest
@@ -56,7 +56,7 @@ class ChatProvider(Protocol):
 
     def chat_stream(
         self, req: ChatCompletionRequest, model: str
-    ) -> AsyncIterator[ChatCompletionChunk]:
+    ) -> AsyncGenerator[ChatCompletionChunk]:
         """HTTP errors raise before the first chunk, so the caller can still fall back.
 
         The stream ends with a finish chunk, then a usage chunk (`choices=[]`) whatever the
@@ -71,3 +71,5 @@ class EmbeddingProvider(Protocol):
     name: str
 
     async def embed(self, req: EmbeddingRequest, model: str) -> EmbeddingResponse: ...
+
+    async def aclose(self) -> None: ...

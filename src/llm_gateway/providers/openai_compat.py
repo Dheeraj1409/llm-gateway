@@ -6,7 +6,7 @@ gateway-only fields, always ask for usage on streams, and ignore fields provider
 puts `index` inside tool_calls, which our strict request models would reject).
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx2
@@ -47,7 +47,7 @@ class OpenAICompatAdapter:
 
     async def chat_stream(
         self, req: ChatCompletionRequest, model: str
-    ) -> AsyncIterator[ChatCompletionChunk]:
+    ) -> AsyncGenerator[ChatCompletionChunk]:
         body = _chat_body(req, model, stream=True)
         async with (
             upstream_errors(self.name),

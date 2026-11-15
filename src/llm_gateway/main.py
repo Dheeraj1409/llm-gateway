@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from llm_gateway.api import health
+from llm_gateway.api import health, v1
 from llm_gateway.config import get_settings
 from llm_gateway.errors import install_error_handlers
 from llm_gateway.observability.logging import RequestLoggingMiddleware, setup_logging
@@ -22,12 +22,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     app.state.db = create_async_engine(settings.database_url.get_secret_value())
     app.state.redis = Redis.from_url(settings.redis_url.get_secret_value())
     app.state.providers = build_providers(settings)
-    log.info("startup", providers=sorted(app.state.providers))
+    log.info("startup", providers=sorted(app.state.providers.chat))
     try:
         yield
     finally:
-        for provider in app.state.providers.values():
-            await provider.aclose()
+        await app.state.providers.aclose()
         await app.state.redis.aclose()
         await app.state.db.dispose()
         log.info("shutdown")
@@ -41,6 +40,7 @@ def create_app() -> FastAPI:
     app.add_middleware(RequestLoggingMiddleware)
     install_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(v1.router)
     return app
 
 

@@ -1,8 +1,15 @@
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from llm_gateway.errors import BudgetExceededError, RateLimitError, install_error_handlers
+from llm_gateway.errors import (
+    BudgetExceededError,
+    RateLimitError,
+    from_upstream,
+    install_error_handlers,
+)
 from llm_gateway.main import app as gateway_app
+from llm_gateway.providers.base import UpstreamError, UpstreamErrorKind
 from llm_gateway.schemas.chat import ChatCompletionRequest
 
 
@@ -102,3 +109,24 @@ def test_gateway_app_returns_unknown_paths_in_openai_shape() -> None:
 
     assert response.status_code == 404
     assert response.json()["error"]["message"] == "Not Found"
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "code"),
+    [
+        ("timeout", 504, "provider_timeout"),
+        ("rate_limited", 503, "provider_unavailable"),
+        ("bad_request", 400, "provider_rejected_request"),
+        ("auth", 502, "provider_error"),
+        ("not_found", 502, "provider_error"),
+        ("server", 502, "provider_error"),
+        ("connection", 502, "provider_error"),
+        ("bad_response", 502, "provider_error"),
+    ],
+)
+def test_upstream_errors_map_to_client_errors(
+    kind: UpstreamErrorKind, status: int, code: str
+) -> None:
+    error = from_upstream(UpstreamError("ollama", kind, "provider's own text"))
+    assert (error.status_code, error.code) == (status, code)
+    assert "provider's own text" not in error.message

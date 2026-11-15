@@ -41,12 +41,16 @@ class RequestLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
+        start = time.perf_counter()
         request_id = uuid.uuid4().hex
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(request_id=request_id)
+        # Read by the pipeline as request.state.request_id / .started.
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
+        state["started"] = start
 
         status = 500
-        start = time.perf_counter()
 
         async def send_with_request_id(message: Message) -> None:
             nonlocal status

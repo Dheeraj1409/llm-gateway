@@ -1,0 +1,76 @@
+"""The OpenAI-compatible routes. FastAPI validates the body; the pipeline does the rest."""
+
+from collections.abc import AsyncGenerator
+from typing import Literal
+
+from fastapi import APIRouter, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from pydantic_core import to_json
+from starlette.types import Receive, Scope, Send
+
+from llm_gateway.pipeline import chat
+from llm_gateway.pipeline.context import RequestContext
+from llm_gateway.pipeline.embeddings import embed
+from llm_gateway.schemas.chat import ChatCompletion, ChatCompletionRequest
+from llm_gateway.schemas.common import GatewayOptions
+from llm_gateway.schemas.embeddings import EmbeddingRequest, EmbeddingResponse
+
+router = APIRouter(prefix="/v1", tags=["v1"])
+
+
+@router.post("/chat/completions", response_model=ChatCompletion)
+async def chat_completions(body: ChatCompletionRequest, request: Request) -> Response:
+    ctx = _context(request, "chat", body.model, body.gateway, stream=body.stream)
+    providers = request.app.state.providers
+    if body.stream:
+        return EventStreamResponse(await chat.open_stream(ctx, body, providers))
+    return _json(await chat.complete(ctx, body, providers))
+
+
+@router.post("/embeddings", response_model=EmbeddingResponse)
+async def embeddings(body: EmbeddingRequest, request: Request) -> Response:
+    ctx = _context(request, "embeddings", body.model, body.gateway)
+    return _json(await embed(ctx, body, request.app.state.providers))
+
+
+class EventStreamResponse(StreamingResponse):
+    """Closes the body however the response ends. When the client leaves during a write,
+    Starlette stops reading the body without closing it, which would hold the upstream
+    connection open (and the provider generating) until garbage collection."""
+
+    media_type = "text/event-stream"
+
+    def __init__(self, events: AsyncGenerator[bytes]) -> None:
+        super().__init__(events, headers={"cache-control": "no-cache"})
+        self._events = events
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._events.aclose()
+
+
+def _context(
+    request: Request,
+    endpoint: Literal["chat", "embeddings"],
+    model: str,
+    gateway: GatewayOptions,
+    *,
+    stream: bool = False,
+) -> RequestContext:
+    return RequestContext(
+        request_id=request.state.request_id,
+        started=request.state.started,
+        endpoint=endpoint,
+        requested_model=model,
+        user_id=gateway.user_id,
+        feature=gateway.feature,
+        stream=stream,
+    )
+
+
+def _json(body: BaseModel) -> Response:
+    """Bypasses FastAPI's response handling, which would validate the reply a second time."""
+    return Response(to_json(body), media_type="application/json")
