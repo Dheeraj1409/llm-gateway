@@ -11,8 +11,14 @@ from llm_gateway.api.v1 import EventStreamResponse
 from llm_gateway.observability.timeline import Timeline
 from llm_gateway.pipeline import chat
 from llm_gateway.pipeline.context import RequestContext
-from llm_gateway.providers.registry import Providers
-from tests.fakes import TEST_KEY, FakeProvider, chat_request, gateway_app, unreachable_limiter
+from tests.fakes import (
+    TEST_KEY,
+    FakeProvider,
+    chat_request,
+    fake_router,
+    gateway_app,
+    unreachable_limiter,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -94,10 +100,9 @@ async def test_event_stream_response_closes_its_body_when_a_write_fails() -> Non
 
 async def test_closing_the_relay_early_closes_the_upstream_stream() -> None:
     fake = FakeProvider()
-    providers = Providers(chat={"ollama": fake}, embedding={})
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "test-app", "u1", "default")
     events = await chat.open_stream(
-        ctx, chat_request(stream=True), providers, unreachable_limiter()
+        ctx, chat_request(stream=True), fake_router(fake), unreachable_limiter()
     )
     await anext(events)
     await events.aclose()  # what the response does when the client leaves mid-write

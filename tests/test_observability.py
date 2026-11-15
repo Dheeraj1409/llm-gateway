@@ -68,6 +68,7 @@ def test_a_request_logs_one_line_with_its_model_call(http: TestClient) -> None:
     assert (line["app_id"], line["status"], line["provider"]) == ("test-app", 200, "ollama")
     assert (line["model"], line["outcome"], line["feature"]) == ("llama3.2", "ok", "match")
     assert (line["prompt_tokens"], line["completion_tokens"]) == (5, 2)
+    assert line["route"] == "request" and "experiment" not in line
     parts = line["read_body_ms"] + line["upstream_ms"] + line["overhead_ms"]
     assert parts == pytest.approx(line["duration_ms"], abs=0.03)
     assert "ttft_ms" not in line
@@ -265,6 +266,7 @@ def test_a_request_is_one_trace_with_a_span_per_step(
     assert root.attributes is not None and llm.attributes is not None
     assert root.attributes["gateway.request_id"] == response.headers["x-request-id"]
     assert root.attributes["http.response.status_code"] == 200
+    assert root.attributes["gateway.route"] == "request"
     assert dict(llm.attributes) | {
         "gen_ai.operation.name": "chat",
         "gen_ai.provider.name": "ollama",

@@ -21,6 +21,8 @@ from llm_gateway.observability.logging import setup_logging
 from llm_gateway.observability.middleware import ObservabilityMiddleware
 from llm_gateway.observability.tracing import setup_tracing
 from llm_gateway.providers.registry import build_providers
+from llm_gateway.routing.catalog import build_catalog
+from llm_gateway.routing.router import Router
 
 log = structlog.get_logger()
 
@@ -34,6 +36,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     app.state.redis = make_redis(settings)
     app.state.limiter = RateLimiter(app.state.redis, timeout_s=settings.redis_timeout_s)
     app.state.providers = build_providers(settings)
+    app.state.router = Router(build_catalog(settings), app.state.providers)
     app.state.keys = KeyStore(
         partial(find_active_key, app.state.db),
         ttl_s=settings.auth_cache_ttl_s,

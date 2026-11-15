@@ -1,4 +1,4 @@
-"""The limits step, before routing: admit the request against its app's rate limits, and settle
+"""The limits step, after routing: admit the request against its app's rate limits, and settle
 its tokens when it ends. Topic 10 adds the budget check here."""
 
 from llm_gateway.limits import tokens
@@ -7,15 +7,14 @@ from llm_gateway.pipeline.context import RequestContext
 
 
 async def admit(
-    ctx: RequestContext, limiter: RateLimiter, prompt_tokens: int, max_output_tokens: int = 0
+    ctx: RequestContext, limiter: RateLimiter, max_output_tokens: int = 0
 ) -> Reservation:
-    """Reserves the prompt estimate plus the output cap the client set, or raises the
-    client's error if a limit refuses the request."""
-    ctx.prompt_estimate = prompt_tokens
+    """Reserves the prompt estimate (ctx.prompt_estimate) plus the output cap the client set,
+    or raises the client's error if a limit refuses the request."""
     with ctx.timeline.step("rate_limit"):
         try:
             reservation = await limiter.acquire(
-                ctx.app_id, ctx.user_id, ctx.limits, prompt_tokens + max_output_tokens
+                ctx.app_id, ctx.user_id, ctx.limits, ctx.prompt_estimate + max_output_tokens
             )
         except Denied as e:
             ctx.rate_limit = e.limit

@@ -5,21 +5,29 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import JSON, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from llm_gateway.auth import keys
 from llm_gateway.auth.keys import AppKey
-from llm_gateway.db import app_keys, apps
+from llm_gateway.db import app_keys, apps, routing_rules
 from llm_gateway.limits.rate import RateLimits
+from llm_gateway.routing import queries as routing
 
 _LIMITS = (apps.c.rpm_limit, apps.c.tpm_limit, apps.c.user_rpm_limit, apps.c.user_tpm_limit)
+# The app's routing rules as one JSON array of rows (NULL if none), so the lookup stays one
+# round trip. SQLAlchemy correlates app_keys to the UPDATE's row.
+_RULES = (
+    select(func.json_agg(func.json_build_array(*routing.COLUMNS), type_=JSON))
+    .where(routing_rules.c.app_id == app_keys.c.app_id)
+    .scalar_subquery()
+)
 
 
 async def find_active_key(engine: AsyncEngine, digest: bytes) -> AppKey | None:
-    """The key with this hash, unless revoked, with its app's limits. Records the use in the
-    same round trip. The key cache holds the limits too, so a change reaches every gateway
-    process within the cache TTL, like a revocation."""
+    """The key with this hash, unless revoked, with its app's limits and routing rules.
+    Records the use in the same round trip. The key cache holds the limits and rules too, so
+    a change reaches every gateway process within the cache TTL, like a revocation."""
     stmt = (
         update(app_keys)
         .where(
@@ -28,13 +36,18 @@ async def find_active_key(engine: AsyncEngine, digest: bytes) -> AppKey | None:
             app_keys.c.app_id == apps.c.id,
         )
         .values(last_used_at=func.now())
-        .returning(app_keys.c.id, app_keys.c.app_id, *_LIMITS)
+        .returning(app_keys.c.id, app_keys.c.app_id, _RULES.label("rules"), *_LIMITS)
     )
     async with engine.begin() as conn:
         row = (await conn.execute(stmt)).one_or_none()
     if row is None:
         return None
-    return AppKey(key_id=row.id, app_id=row.app_id, limits=RateLimits(*row[2:]))
+    return AppKey(
+        key_id=row.id,
+        app_id=row.app_id,
+        limits=RateLimits(*row[3:]),
+        routing=routing.to_rules(row.rules or ()),
+    )
 
 
 async def create_app(engine: AsyncEngine, app_id: str) -> None:

@@ -57,6 +57,10 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
         }
         if ctx.rate_limit is not None:
             fields["rate_limit"] = ctx.rate_limit
+        if ctx.route is not None:
+            fields["route"] = ctx.route
+        if ctx.experiment is not None:
+            fields["experiment"] = ctx.experiment
     if (ctx := x.routed) is not None:
         fields |= {
             "provider": ctx.provider,

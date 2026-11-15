@@ -4,6 +4,7 @@ from typing import Literal
 from llm_gateway.limits.rate import LimitName, RateLimits, Status
 from llm_gateway.observability.timeline import Timeline
 from llm_gateway.providers.base import UpstreamError, UpstreamErrorKind
+from llm_gateway.routing.rules import Arm, RouteSource, RoutingRule
 from llm_gateway.schemas.chat import FinishReason
 
 Outcome = Literal["ok", "error", "interrupted"]
@@ -23,13 +24,16 @@ class RequestContext:
     feature: str
     stream: bool = False
     limits: RateLimits = RateLimits()  # the app's, cached with its key
+    rule: RoutingRule | None = None  # the app's rule for this feature, cached with its key
 
-    prompt_estimate: int = 0  # our count before the call (limits/tokens.py), for the limits
+    prompt_estimate: int = 0  # our count before the call (limits/tokens.py): routing, limits
+    route: RouteSource | None = None  # set once routed: whether the rule or the request chose
+    experiment: Arm | None = None
     # None: the app has no rate limits. Else the check's status, or the limit that refused it.
     rate_limit: Status | LimitName | None = None
 
-    provider: str | None = None  # set once routed: a request without one never reached a model
-    model: str | None = None  # the concrete model it was routed to
+    provider: str | None = None  # set when the call starts: without one, no model was called
+    model: str | None = None  # the concrete model called
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     finish_reason: FinishReason | None = None

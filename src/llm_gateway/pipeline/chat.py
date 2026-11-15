@@ -3,13 +3,17 @@
 The steps don't share an interface: a cache hit skips the rest, retries wrap only the provider
 call, and output guardrails may call the provider again. So each step is an explicit call:
 
-    rate limits (Topic 7) -> route (8) -> provider call (retries + fallback, 9) -> settle tokens
+    route (Topic 8) -> rate limits (7) -> provider call (retries + fallback, 9) -> settle tokens
+
+Routing comes first because it does no I/O and can refuse the request (unknown model, too
+long): such a request then spends none of the caller's quota and never touches Redis.
 
 The app key is already checked (api/auth.py) when these run. Later topics add, in order:
-budgets (10) next to the rate limits and input guardrails (12) before routing; a cache lookup
-(11) before the provider call; output guardrails (13), the cache write (11) and the budget
-charge (10) after it. Each step records its time on ctx.timeline; the middleware logs the
-request and builds its metrics and trace once the response is sent.
+input guardrails (12) before routing; budgets (10) next to the rate limits; a cache lookup
+(11) before the provider call, keyed on the routed model so an experiment's arms never share
+answers; output guardrails (13), the cache write (11) and the budget charge (10) after it.
+Each step records its time on ctx.timeline; the middleware logs the request and builds its
+metrics and trace once the response is sent.
 """
 
 from collections.abc import AsyncGenerator
@@ -24,9 +28,8 @@ from llm_gateway.limits.rate import RateLimiter, Reservation
 from llm_gateway.observability.timeline import LLM_STEP, Timeline
 from llm_gateway.pipeline.admission import admit, used_tokens
 from llm_gateway.pipeline.context import RequestContext
-from llm_gateway.pipeline.router import chat_route
-from llm_gateway.providers.base import ChatProvider, UpstreamError
-from llm_gateway.providers.registry import Providers
+from llm_gateway.providers.base import UpstreamError
+from llm_gateway.routing.router import ChatPlan, ChatRoute, Router
 from llm_gateway.schemas.chat import (
     ChatCompletion,
     ChatCompletionChunk,
@@ -38,22 +41,23 @@ DONE = b"data: [DONE]\n\n"
 
 
 async def complete(
-    ctx: RequestContext, req: ChatCompletionRequest, providers: Providers, limiter: RateLimiter
+    ctx: RequestContext, req: ChatCompletionRequest, router: Router, limiter: RateLimiter
 ) -> ChatCompletion:
-    reservation = await admit(ctx, limiter, tokens.chat_prompt(req), tokens.output_cap(req))
+    plan = _route(ctx, req, router)
+    reservation = await admit(ctx, limiter, tokens.output_cap(req))
     try:
-        return await _complete(ctx, req, providers)
+        return await _complete(ctx, req, plan.routes[0])
     finally:
         reservation.settle(used_tokens(ctx, generated=False))
 
 
 async def _complete(
-    ctx: RequestContext, req: ChatCompletionRequest, providers: Providers
+    ctx: RequestContext, req: ChatCompletionRequest, route: ChatRoute
 ) -> ChatCompletion:
-    provider, model = _route(ctx, req, providers)
+    _calling(ctx, route)
     start = Timeline.now()
     try:
-        reply = await provider.chat(req, model)
+        reply = await route.provider.chat(req, route.model.id)
     except UpstreamError as e:
         ctx.fail(e)
         raise from_upstream(e) from e
@@ -68,14 +72,15 @@ async def _complete(
 
 
 async def open_stream(
-    ctx: RequestContext, req: ChatCompletionRequest, providers: Providers, limiter: RateLimiter
+    ctx: RequestContext, req: ChatCompletionRequest, router: Router, limiter: RateLimiter
 ) -> AsyncGenerator[bytes]:
     """Returns once the first chunk has arrived. Starlette sends 200 and the headers before it
     reads the body, so this wait is what lets a failure up to the first chunk still be an
     ordinary HTTP error. Topic 9 retries and falls back around `_first_chunk`."""
-    reservation = await admit(ctx, limiter, tokens.chat_prompt(req), tokens.output_cap(req))
+    plan = _route(ctx, req, router)
+    reservation = await admit(ctx, limiter, tokens.output_cap(req))
     try:
-        chunks, first, start = await _first_chunk(ctx, req, providers)
+        chunks, first, start = await _first_chunk(ctx, req, plan.routes[0])
     except BaseException:
         reservation.settle(used_tokens(ctx, generated=False))
         raise
@@ -83,15 +88,17 @@ async def open_stream(
 
 
 async def _first_chunk(
-    ctx: RequestContext, req: ChatCompletionRequest, providers: Providers
+    ctx: RequestContext, req: ChatCompletionRequest, route: ChatRoute
 ) -> tuple[AsyncGenerator[ChatCompletionChunk], ChatCompletionChunk, int]:
-    provider, model = _route(ctx, req, providers)
+    _calling(ctx, route)
     start = Timeline.now()
-    chunks = provider.chat_stream(req, model)
+    chunks = route.provider.chat_stream(req, route.model.id)
     try:
         first = await anext(chunks, None)
         if first is None:
-            raise UpstreamError(provider.name, "bad_response", "stream ended before any chunk")
+            raise UpstreamError(
+                route.model.provider, "bad_response", "stream ended before any chunk"
+            )
     except UpstreamError as e:
         ctx.fail(e)
         ctx.timeline.add(LLM_STEP, start, error=e.kind)
@@ -159,10 +166,15 @@ def _sse(body: BaseModel) -> bytes:
     return b"data: " + to_json(body) + b"\n\n"
 
 
-def _route(
-    ctx: RequestContext, req: ChatCompletionRequest, providers: Providers
-) -> tuple[ChatProvider, str]:
+def _route(ctx: RequestContext, req: ChatCompletionRequest, router: Router) -> ChatPlan:
+    ctx.prompt_estimate = tokens.chat_prompt(req)
     with ctx.timeline.step("route"):
-        route = chat_route(req.model)
-    ctx.provider, ctx.model = route.provider, route.model
-    return providers.chat[route.provider], route.model
+        plan = router.chat(ctx, req)
+    ctx.route, ctx.experiment = plan.source, plan.experiment
+    return plan
+
+
+def _calling(ctx: RequestContext, route: ChatRoute) -> None:
+    """Set when the call starts, not when routed: a request the limits refuse never reached
+    a model, and with fallbacks (Topic 9) the model can change between attempts."""
+    ctx.provider, ctx.model = route.model.provider, route.model.id

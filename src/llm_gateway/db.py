@@ -9,6 +9,7 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     MetaData,
+    SmallInteger,
     Table,
     Text,
     Uuid,
@@ -30,6 +31,9 @@ metadata = MetaData(
     }
 )
 
+SLUG = "^[a-z0-9][a-z0-9-]{0,63}$"
+FEATURE = "^[a-z0-9][a-z0-9_-]{0,63}$"  # as in GatewayOptions.feature
+
 # NULL passes a CHECK, so this only rejects a limit of 0 or less.
 LIMITS_POSITIVE = "rpm_limit > 0 AND tpm_limit > 0 AND user_rpm_limit > 0 AND user_tpm_limit > 0"
 
@@ -45,7 +49,7 @@ apps = Table(
     Column("tpm_limit", Integer),
     Column("user_rpm_limit", Integer),
     Column("user_tpm_limit", Integer),
-    CheckConstraint(r"id ~ '^[a-z0-9][a-z0-9-]{0,63}$'", name="id_is_slug"),
+    CheckConstraint(f"id ~ '{SLUG}'", name="id_is_slug"),
     CheckConstraint(LIMITS_POSITIVE, name="limits_positive"),
 )
 
@@ -63,6 +67,26 @@ app_keys = Table(
     # by up to the cache TTL. Enough to see that an old key went quiet before revoking it.
     Column("last_used_at", DateTime(timezone=True)),
     Column("revoked_at", DateTime(timezone=True)),
+)
+
+# The admin's routing for one feature of an app (routing/rules.py), read with the app's keys.
+# Model names aren't checked against the catalog here: it lives in code, and a rule left
+# naming a model a later deploy removed is skipped by the router.
+routing_rules = Table(
+    "routing_rules",
+    metadata,
+    Column("app_id", Text, ForeignKey("apps.id"), primary_key=True),
+    Column("feature", Text, primary_key=True),
+    Column("model", Text),  # a tier alias or model id; NULL: the model the request names
+    Column("experiment_model", Text),
+    Column("experiment_percent", SmallInteger),  # share of the feature's users
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint(f"feature ~ '{FEATURE}'", name="feature_is_slug"),
+    CheckConstraint("model IS NOT NULL OR experiment_model IS NOT NULL", name="not_empty"),
+    CheckConstraint(
+        "(experiment_model IS NULL) = (experiment_percent IS NULL)", name="experiment_complete"
+    ),
+    CheckConstraint("experiment_percent BETWEEN 1 AND 99", name="experiment_percent_range"),
 )
 
 

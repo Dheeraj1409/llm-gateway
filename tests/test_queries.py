@@ -15,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from llm_gateway.auth import keys, queries
 from llm_gateway.db import metadata
 from llm_gateway.limits.rate import RateLimits
+from llm_gateway.routing import queries as routing
+from llm_gateway.routing.rules import Experiment, RoutingRule
 
 URL = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [
@@ -90,3 +92,39 @@ async def test_the_key_lookup_returns_the_apps_limits(engine: AsyncEngine) -> No
     assert await queries.set_limits(engine, "no-such-app", {"rpm": 1}) is None
     with pytest.raises(IntegrityError):
         await queries.set_limits(engine, "blog-writer", {"tpm": 0})
+
+
+async def test_a_key_brings_its_apps_routing_rules_only(engine: AsyncEngine) -> None:
+    await queries.create_app(engine, "careerpilot")
+    summarize = RoutingRule(model="lite", experiment=Experiment("pro", 10))
+    await routing.set_rule(engine, "blog-writer", "summarize", summarize)
+    await routing.set_rule(engine, "blog-writer", "outline", RoutingRule(model="pro"))
+    await routing.set_rule(engine, "careerpilot", "match", RoutingRule(model="lite"))
+    _, secret = await queries.create_key(engine, "blog-writer", "prod")
+    found = await queries.find_active_key(engine, keys.digest(secret))
+    assert found is not None
+    assert found.routing == {"summarize": summarize, "outline": RoutingRule(model="pro")}
+
+
+async def test_setting_a_rule_replaces_it_and_an_empty_one_deletes_it(engine: AsyncEngine) -> None:
+    ramped = RoutingRule(experiment=Experiment("pro", 20))
+    await routing.set_rule(engine, "blog-writer", "summarize", RoutingRule(model="lite"))
+    await routing.set_rule(engine, "blog-writer", "summarize", ramped)
+    assert await routing.list_rules(engine, "blog-writer") == {"summarize": ramped}
+    await routing.set_rule(engine, "blog-writer", "summarize", RoutingRule())
+    assert await routing.list_rules(engine, "blog-writer") == {}
+
+
+@pytest.mark.parametrize(
+    ("app_id", "feature", "rule"),
+    [
+        ("nope", "summarize", RoutingRule(model="lite")),  # no such app
+        ("blog-writer", "Not.A.Slug", RoutingRule(model="lite")),
+        ("blog-writer", "summarize", RoutingRule(experiment=Experiment("pro", 100))),
+    ],
+)
+async def test_the_schema_rejects_a_bad_rule(
+    engine: AsyncEngine, app_id: str, feature: str, rule: RoutingRule
+) -> None:
+    with pytest.raises(IntegrityError):
+        await routing.set_rule(engine, app_id, feature, rule)

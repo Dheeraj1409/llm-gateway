@@ -12,10 +12,12 @@ tells them nothing about any stored key.
 
 import hashlib
 import secrets
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from uuid import UUID
 
 from llm_gateway.limits.rate import RateLimits
+from llm_gateway.routing.rules import RoutingRule
 
 PREFIX = "gwk_"
 _RANDOM_BYTES = 32
@@ -25,11 +27,13 @@ _DISPLAY_LENGTH = len(PREFIX) + 8
 
 @dataclass(frozen=True, slots=True)
 class AppKey:
-    """The authenticated caller: which key, the app it belongs to, and that app's limits."""
+    """The authenticated caller: which key, the app it belongs to, and that app's limits and
+    routing rules."""
 
     key_id: UUID
     app_id: str
     limits: RateLimits = RateLimits()
+    routing: Mapping[str, RoutingRule] = field(default_factory=dict[str, RoutingRule])  # by feature
 
 
 @dataclass(frozen=True, slots=True)

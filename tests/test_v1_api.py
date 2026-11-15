@@ -1,13 +1,17 @@
 """The /v1 routes driven by the real OpenAI SDK: what it accepts, the apps will accept."""
 
+from uuid import UUID
+
 import openai
 import pytest
 from fastapi.testclient import TestClient
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
+from llm_gateway.auth.keys import AppKey
 from llm_gateway.providers.base import UpstreamError
-from tests.fakes import AUTH_HEADER, TEST_KEY, FakeProvider, gateway_app
+from llm_gateway.routing.rules import RoutingRule
+from tests.fakes import AUTH_HEADER, TEST_KEY, FakeLookup, FakeProvider, gateway_app, key_store
 
 GATEWAY = {"gateway": {"user_id": "u1"}}
 MESSAGES: list[ChatCompletionMessageParam] = [{"role": "user", "content": "hi"}]
@@ -49,6 +53,29 @@ def test_tier_aliases_and_concrete_ids_are_routed(
     reply = sdk.chat.completions.create(model=model, messages=MESSAGES, extra_body=GATEWAY)
     assert reply.model == routed
     assert fake.models == [routed]
+
+
+def test_a_feature_rule_routes_that_features_requests(fake: FakeProvider) -> None:
+    routing = {"summarize": RoutingRule(model="lite")}
+    caller = AppKey(key_id=UUID(int=1), app_id="test-app", routing=routing)
+    http = TestClient(gateway_app(fake, key_store(FakeLookup({TEST_KEY: caller}))))
+    for feature in ("summarize", "default"):
+        gateway = {"user_id": "u1", "feature": feature}
+        body = {"model": "standard", "messages": MESSAGES, "gateway": gateway}
+        assert http.post("/v1/chat/completions", json=body, headers=AUTH_HEADER).is_success
+    assert fake.models == ["gemma3:270m", "llama3.2"]
+
+
+def test_a_prompt_over_the_context_window_is_refused_before_the_call(
+    sdk: OpenAI, fake: FakeProvider
+) -> None:
+    long = "word " * 4_000  # about 5,000 tokens; Ollama would silently drop the start
+    with pytest.raises(openai.BadRequestError) as e:
+        sdk.chat.completions.create(
+            model="standard", messages=[{"role": "user", "content": long}], extra_body=GATEWAY
+        )
+    assert (e.value.code, e.value.param) == ("context_length_exceeded", "messages")
+    assert fake.models == []
 
 
 def test_unknown_model_is_404(sdk: OpenAI, fake: FakeProvider) -> None:

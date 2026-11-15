@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     auth_lookup_timeout_s: float = 1.0
 
     ollama_base_url: str = "http://localhost:11434/v1"
+    # Must equal OLLAMA_CONTEXT_LENGTH on the Ollama server (4096 if unset, whatever the model
+    # supports). Ollama answers a longer prompt with 200 after silently dropping its start
+    # (measured: 13k tokens in, 2051 counted, wrong answer), so the router refuses requests
+    # that clearly don't fit. Ollama's OpenAI-compatible API can't set num_ctx per request.
+    ollama_context_window: int = Field(default=4096, gt=0)
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     gemini_api_key: SecretStr | None = None  # Gemini is only enabled when set
     provider_connect_timeout_s: float = 5.0

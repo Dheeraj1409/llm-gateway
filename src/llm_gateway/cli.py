@@ -5,8 +5,13 @@
     gateway-admin list-keys [blog-writer]
     gateway-admin revoke-key <key-id>
     gateway-admin limits blog-writer [--rpm 600] [--tpm 200000] [--user-rpm 60] [--user-tpm none]
+    gateway-admin route blog-writer [summarize] [--model lite|none]
+                                    [--experiment llama3.2|none] [--percent 10]
 
 `limits` shows the app's rate limits and changes the ones given; "none" removes a limit.
+`route` shows the app's routing rules and changes the feature's: --model replaces the model
+the requests name; --experiment sends --percent of the feature's users to another model
+(--percent alone ramps an experiment up or down).
 
 Rotating a key without downtime: create a second key, deploy the app with it, wait until
 list-keys shows the old key's last use stop moving, then revoke the old key.
@@ -24,6 +29,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from llm_gateway.auth import queries
 from llm_gateway.config import get_settings
 from llm_gateway.db import make_engine
+from llm_gateway.routing import queries as routing
+from llm_gateway.routing.catalog import build_catalog
+from llm_gateway.routing.rules import Experiment, RoutingRule
 
 
 def main() -> None:
@@ -43,6 +51,12 @@ def _parser() -> argparse.ArgumentParser:
     limits.add_argument("app_id")
     for name in _LIMIT_FLAGS:
         limits.add_argument(f"--{name.replace('_', '-')}", type=_limit, default=_UNCHANGED)
+    route = commands.add_parser("route", help="which model each feature of an app uses")
+    route.add_argument("app_id")
+    route.add_argument("feature", nargs="?")
+    route.add_argument("--model", type=_model, default=_UNCHANGED, help="a tier, a model, none")
+    route.add_argument("--experiment", type=_model, default=_UNCHANGED)
+    route.add_argument("--percent", type=_percent, default=_UNCHANGED, help="1-99")
     return parser
 
 
@@ -55,6 +69,20 @@ def _limit(value: str) -> int | None:
         return None
     if not value.isdigit() or int(value) == 0:
         raise argparse.ArgumentTypeError("a positive integer or 'none'")
+    return int(value)
+
+
+def _model(value: str) -> str | None:
+    if value == "none":
+        return None
+    if value not in (names := build_catalog(get_settings()).names()):
+        raise argparse.ArgumentTypeError(f"one of: {', '.join(sorted(names))}, none")
+    return value
+
+
+def _percent(value: str) -> int:
+    if not value.isdigit() or not 1 <= int(value) <= 99:
+        raise argparse.ArgumentTypeError("an integer from 1 to 99")
     return int(value)
 
 
@@ -102,6 +130,57 @@ async def _command(engine: AsyncEngine, args: argparse.Namespace) -> int:
             if changes:
                 ttl = get_settings().auth_cache_ttl_s
                 print(f"gateway processes apply the change within {ttl:g} s")
+        case "route":
+            return await _route(engine, args)
         case _:
             raise AssertionError(args.command)
     return 0
+
+
+async def _route(engine: AsyncEngine, args: argparse.Namespace) -> int:
+    rules = await routing.list_rules(engine, args.app_id)
+    changing = any(v is not _UNCHANGED for v in (args.model, args.experiment, args.percent))
+    if args.feature is None:
+        if changing:
+            print("error: name the feature to change", file=sys.stderr)
+            return 1
+        for feature, rule in rules.items():
+            print(_describe(feature, rule))
+        return 0
+    if not changing:
+        print(_describe(args.feature, rules.get(args.feature, RoutingRule())))
+        return 0
+    try:
+        rule = _changed(rules.get(args.feature, RoutingRule()), args)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    await routing.set_rule(engine, args.app_id, args.feature, rule)
+    print(_describe(args.feature, rule))
+    print(f"gateway processes apply the change within {get_settings().auth_cache_ttl_s:g} s")
+    return 0
+
+
+def _changed(old: RoutingRule, args: argparse.Namespace) -> RoutingRule:
+    model = old.model if args.model is _UNCHANGED else args.model
+    experiment, percent = old.experiment, args.percent
+    if args.experiment is None:
+        experiment = None
+    elif args.experiment is not _UNCHANGED:
+        if percent is _UNCHANGED:
+            if experiment is None:
+                raise ValueError("a new experiment needs --percent")
+            percent = experiment.percent
+        experiment = Experiment(args.experiment, percent)
+    elif percent is not _UNCHANGED:
+        if experiment is None:
+            raise ValueError("the feature has no experiment; add --experiment")
+        experiment = Experiment(experiment.model, percent)
+    return RoutingRule(model, experiment)
+
+
+def _describe(feature: str, rule: RoutingRule) -> str:
+    text = f"{feature:<16} model {rule.model or '(as requested)'}"
+    if (e := rule.experiment) is not None:
+        text += f"  experiment {e.model} for {e.percent}% of users"
+    return text

@@ -27,13 +27,13 @@ from llm_gateway.observability.timeline import Timeline
 from llm_gateway.pipeline import chat
 from llm_gateway.pipeline.admission import used_tokens
 from llm_gateway.pipeline.context import RequestContext
-from llm_gateway.providers.registry import Providers
 from tests.fakes import (
     AUTH_HEADER,
     TEST_KEY,
     FakeLookup,
     FakeProvider,
     chat_request,
+    fake_router,
     gateway_app,
     key_store,
     unreachable_limiter,
@@ -282,6 +282,7 @@ async def test_a_refused_request_is_a_429_the_sdk_can_wait_on(limiter: RateLimit
     assert checks("user_rpm") == before + 1
     [line] = [log for log in logs if log["event"] == "request"]
     assert line["rate_limit"] == "user_rpm" and line["error_code"] == "rate_limit_exceeded"
+    assert line["route"] == "request" and "provider" not in line  # routed, but never called
 
 
 @needs_redis
@@ -302,10 +303,10 @@ async def test_a_request_is_charged_the_tokens_the_provider_counted(
 async def test_a_stream_is_charged_its_usage_or_an_estimate(
     limiter: RateLimiter, redis: Redis, read: int
 ) -> None:
-    providers = Providers(chat={"ollama": FakeProvider()}, embedding={})
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "test-app", "u1", "default")
     ctx.limits = RateLimits(tpm=60)
-    events = await chat.open_stream(ctx, chat_request(stream=True), providers, limiter)
+    router = fake_router(FakeProvider())
+    events = await chat.open_stream(ctx, chat_request(stream=True), router, limiter)
     for _ in range(read):
         await anext(events)
     await events.aclose()
@@ -324,3 +325,12 @@ async def test_with_redis_down_limited_requests_go_through() -> None:
         for _ in range(3):
             assert (await http.post("/v1/chat/completions", json=body)).status_code == 200
     assert checks("unavailable") == before + 3
+
+
+async def test_a_request_the_router_refuses_spends_no_quota() -> None:
+    before = checks("unavailable")
+    app = limited_app(RateLimits(rpm=1), unreachable_limiter())
+    body = BODY | {"model": "gpt-9", "gateway": {"user_id": "u1"}}
+    async with client(app) as http:
+        assert (await http.post("/v1/chat/completions", json=body)).status_code == 404
+    assert checks("unavailable") == before  # the limiter was never asked

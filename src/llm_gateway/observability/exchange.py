@@ -23,5 +23,5 @@ class Exchange:
 
     @property
     def routed(self) -> RequestContext | None:
-        """The context, if the request reached the routing step and got a model."""
+        """The context, if the request got as far as calling a model."""
         return self.ctx if self.ctx is not None and self.ctx.provider is not None else None
