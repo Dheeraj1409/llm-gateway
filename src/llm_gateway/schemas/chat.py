@@ -180,6 +180,21 @@ class ChatCompletionRequest(StrictModel):
             raise ValueError("send max_tokens or max_completion_tokens, not both")
         return self
 
+    @model_validator(mode="after")
+    def _tool_results_answer_earlier_calls(self) -> Self:
+        """OpenAI rejects these too. Adapters rely on it: Gemini needs the function name,
+        which only the matching tool call carries."""
+        call_ids: set[str] = set()
+        for i, message in enumerate(self.messages):
+            if isinstance(message, AssistantMessage):
+                call_ids.update(call.id for call in message.tool_calls or [])
+            elif isinstance(message, ToolMessage) and message.tool_call_id not in call_ids:
+                raise ValueError(
+                    f"messages.{i}.tool_call_id {message.tool_call_id!r} does not match "
+                    "an earlier assistant tool call"
+                )
+        return self
+
 
 # ---------------------------------------------------------------- response (stream=false)
 

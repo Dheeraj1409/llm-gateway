@@ -134,3 +134,13 @@ def test_our_reply_is_valid_history_on_the_next_turn() -> None:
     reply = completion.model_dump(mode="json")["choices"][0]["message"]
 
     assert AssistantMessage.model_validate(reply).tool_calls
+
+
+def test_tool_result_must_answer_an_earlier_tool_call() -> None:
+    with pytest.raises(ValidationError, match="does not match an earlier assistant tool call"):
+        request(
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "tool", "tool_call_id": "call_9", "content": "31C"},
+            ]
+        )

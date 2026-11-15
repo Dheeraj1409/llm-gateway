@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "asyncpg>=0.32.0",
     "fastapi>=0.163.0",
+    "httpx2>=2.16.0",
     "pydantic-settings>=2.16.3",
     "redis>=8.1.0",
     "sqlalchemy[asyncio]>=2.1.8",
@@ -23,7 +24,6 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "httpx2>=2.16.0",
     "pytest>=9.2.0",
     "ruff>=0.17.5",
 ]

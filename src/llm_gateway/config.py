@@ -13,6 +13,13 @@ class Settings(BaseSettings):
     database_url: SecretStr
     redis_url: SecretStr
 
+    ollama_base_url: str = "http://localhost:11434/v1"
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    gemini_api_key: SecretStr | None = None  # Gemini is only enabled when set
+    provider_connect_timeout_s: float = 5.0
+    provider_read_timeout_s: float = 60.0
+    provider_max_connections: int = 500  # per provider; see providers/http.py
+
 
 @lru_cache
 def get_settings() -> Settings:

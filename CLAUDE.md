@@ -24,7 +24,7 @@ Act as a senior AI/backend engineer and mentor throughout this project. If you d
 2. **Input guardrails** — mask PII (phone, email, Aadhaar/PAN); detect and block prompt injection and disallowed requests. Restore masked values in the response if the app is allowed to see them.
 3. **Semantic cache** — embed the request and check Redis vector index for a close-enough prior answer. On hit, return immediately (no model call). Cache is per-app, never cross-user; tool calls and high-temperature requests are not cached by default.
 4. **Router** — pick model + provider based on quality tier (lite / standard / pro / reasoning), feature routing rules, and live provider health. Support traffic splits for A/B experiments.
-5. **Provider call** — call the chosen provider via our own async httpx adapter. Stream the response token by token.
+5. **Provider call** — call the chosen provider via our own async httpx2 adapter. Stream the response token by token.
 6. **Retries & circuit breaker** — on error or timeout, retry with exponential back-off, then fall back to the next model in the same tier. A provider that keeps failing is removed from rotation temporarily.
 7. **Output guardrails** — scan the response for leaked PII or format violations. If the app required structured output and got free text, re-prompt once automatically.
 8. **Observability** — emit a full trace (every step + timing) and update cost/latency/error/cache metrics per app, feature, and model.
@@ -51,7 +51,9 @@ Act as a senior AI/backend engineer and mentor throughout this project. If you d
 
 | Decision | Choice |
 |---|---|
-| Provider adapters | Own async `httpx` adapters — no LiteLLM |
+| Provider adapters | Own async `httpx2` adapters — no LiteLLM, no provider SDKs. One adapter per wire format, not per company |
+| Week-1 providers (free) | Ollama via the OpenAI-compatible adapter; Gemini via its native `generateContent` API (synthetic data only on the free tier) |
+| Client `/v1/embeddings` | Ollama via the OpenAI-compatible adapter (the cache's internal embedder is decided in Topic 11) |
 | Framework | Python + FastAPI + uv |
 | System of record | PostgreSQL |
 | Counters / cache / circuit-breaker state | Redis 8 (including vector search for semantic cache) |

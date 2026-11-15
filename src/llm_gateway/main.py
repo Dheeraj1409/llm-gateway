@@ -10,6 +10,7 @@ from llm_gateway.api import health
 from llm_gateway.config import get_settings
 from llm_gateway.errors import install_error_handlers
 from llm_gateway.observability.logging import RequestLoggingMiddleware, setup_logging
+from llm_gateway.providers.registry import build_providers
 
 log = structlog.get_logger()
 
@@ -20,10 +21,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     settings = get_settings()
     app.state.db = create_async_engine(settings.database_url.get_secret_value())
     app.state.redis = Redis.from_url(settings.redis_url.get_secret_value())
-    log.info("startup")
+    app.state.providers = build_providers(settings)
+    log.info("startup", providers=sorted(app.state.providers))
     try:
         yield
     finally:
+        for provider in app.state.providers.values():
+            await provider.aclose()
         await app.state.redis.aclose()
         await app.state.db.dispose()
         log.info("shutdown")
