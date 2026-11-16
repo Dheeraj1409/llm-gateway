@@ -33,6 +33,42 @@ services:
       timeout: 3s
       retries: 10
 
+  # Dashboards and alerts: `docker compose --profile monitoring up -d` (deploy/README.md).
+  # Both use the host network, as the gateway runs on the host (uvicorn on 127.0.0.1:8000);
+  # they listen on 127.0.0.1 only. Linux; Docker Desktop needs its host networking turned on.
+  prometheus:
+    image: prom/prometheus:v3.15.1
+    profiles: [monitoring]
+    network_mode: host
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.listen-address=127.0.0.1:9090
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+
+  grafana:
+    image: grafana/grafana:13.2.5
+    profiles: [monitoring]
+    network_mode: host
+    depends_on: [prometheus]
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"  # local only: look without logging in, as a viewer
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/overview.json
+      LEDGER_READER_PASSWORD: ledger_reader  # deploy/postgres/ledger-reader.sql
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/etc/grafana/dashboards:ro
+
 volumes:
   postgres_data:
   redis_data:
+  prometheus_data:

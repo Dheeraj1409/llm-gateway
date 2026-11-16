@@ -1,0 +1,1017 @@
+{
+  "uid": "gateway-spend",
+  "title": "LLM Gateway: spend",
+  "description": "Cost per app, feature and model per day, budgets, and cache savings, from the usage ledger in Postgres: the numbers the budgets are enforced on.",
+  "tags": [
+    "llm-gateway"
+  ],
+  "editable": false,
+  "graphTooltip": 1,
+  "schemaVersion": 41,
+  "version": 1,
+  "time": {
+    "from": "now-30d",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "timezone": "browser",
+  "templating": {
+    "list": [
+      {
+        "name": "app",
+        "label": "App",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "ledger"
+        },
+        "definition": "SELECT id FROM apps ORDER BY id",
+        "query": "SELECT id FROM apps ORDER BY id",
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "refresh": 1,
+        "sort": 0
+      },
+      {
+        "name": "budget_tz",
+        "type": "constant",
+        "hide": 2,
+        "query": "UTC",
+        "current": {
+          "text": "UTC",
+          "value": "UTC"
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [
+    {
+      "title": "Gateway dashboards",
+      "type": "dashboards",
+      "tags": [
+        "llm-gateway"
+      ],
+      "asDropdown": false,
+      "includeVars": false,
+      "keepTime": true
+    }
+  ],
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Spend",
+      "description": "Model calls over the time range, failed ones included (at no cost).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT coalesce(sum(cost_nano_usd), 0) / 1e9 AS spend\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 4
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 1,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Saved by cache",
+      "description": "What the requests answered from the cache would have cost.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT coalesce(sum(saved_nano_usd), 0) / 1e9 AS saved\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 4
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 2,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Cost saved by cache",
+      "description": "Saved as a share of what everything would have cost without the cache.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT sum(saved_nano_usd)::float8 / nullif(sum(saved_nano_usd) + sum(cost_nano_usd), 0) AS saved_share\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 3,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Answered from cache",
+      "description": "Cache hits as a share of requests answered (by a model or the cache).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT sum(cache_hits)::float8 / nullif(sum(cache_hits) + sum(requests), 0) AS hit_share\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 0.2
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 4,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Spend per day by app",
+      "description": "Days in the gateway's BUDGET_TIMEZONE, like the budgets.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT day::timestamp AT TIME ZONE '${budget_tz}' AS time, app_id AS metric, sum(cost_nano_usd) / 1e9 AS value\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})\nGROUP BY 1, 2\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "decimals": 4,
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 5,
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 0,
+        "y": 4
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Spend per day by feature",
+      "description": "Days in the gateway's BUDGET_TIMEZONE, like the budgets.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT day::timestamp AT TIME ZONE '${budget_tz}' AS time, app_id || '/' || feature AS metric, sum(cost_nano_usd) / 1e9 AS value\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})\nGROUP BY 1, 2\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "decimals": 4,
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 6,
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 8,
+        "y": 4
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Spend per day by model",
+      "description": "Days in the gateway's BUDGET_TIMEZONE, like the budgets.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT day::timestamp AT TIME ZONE '${budget_tz}' AS time, provider || '/' || model AS metric, sum(cost_nano_usd) / 1e9 AS value\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})\nGROUP BY 1, 2\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "decimals": 4,
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 7,
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 16,
+        "y": 4
+      }
+    },
+    {
+      "type": "table",
+      "title": "Budgets",
+      "description": "Each budgeted app's spend in the current day and month (BUDGET_TIMEZONE) against its caps, from the ledger. The gateway enforces them on Redis counters that also hold the requests in flight, and the ledger is up to a second behind, so this can lag slightly. 80% sends GatewayBudgetAt80Percent.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "WITH today AS (SELECT (now() AT TIME ZONE '${budget_tz}')::date AS d)\nSELECT a.id AS app,\n  a.daily_budget_usd AS daily_budget,\n  coalesce(sum(u.cost_nano_usd) FILTER (WHERE u.day = t.d), 0) / 1e9 AS spent_today,\n  coalesce(sum(u.cost_nano_usd) FILTER (WHERE u.day = t.d), 0) / 1e9 / a.daily_budget_usd AS daily_used,\n  a.monthly_budget_usd AS monthly_budget,\n  coalesce(sum(u.cost_nano_usd), 0) / 1e9 AS spent_this_month,\n  coalesce(sum(u.cost_nano_usd), 0) / 1e9 / a.monthly_budget_usd AS monthly_used\nFROM apps a\nCROSS JOIN today t\nLEFT JOIN usage_daily u\n  ON u.app_id = a.id AND u.day >= date_trunc('month', t.d::timestamp)::date AND u.day <= t.d\nWHERE (a.daily_budget_usd IS NOT NULL OR a.monthly_budget_usd IS NOT NULL)\n  AND a.id IN (${app:sqlstring})\nGROUP BY a.id, a.daily_budget_usd, a.monthly_budget_usd\nORDER BY greatest(coalesce(sum(u.cost_nano_usd) FILTER (WHERE u.day = t.d), 0) / 1e9 / a.daily_budget_usd,\n  coalesce(sum(u.cost_nano_usd), 0) / 1e9 / a.monthly_budget_usd) DESC NULLS LAST"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "app"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "App"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "daily_budget"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Daily budget"
+              },
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "spent_today"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Spent today"
+              },
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "daily_used"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Of daily"
+              },
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "gauge",
+                  "mode": "basic",
+                  "valueDisplayMode": "text"
+                }
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "max",
+                "value": 1
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 0.8
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "monthly_budget"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Monthly budget"
+              },
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "spent_this_month"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Spent this month"
+              },
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "monthly_used"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Of monthly"
+              },
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "gauge",
+                  "mode": "basic",
+                  "valueDisplayMode": "text"
+                }
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "max",
+                "value": 1
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 0.8
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "sortBy": []
+      },
+      "id": 8,
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      }
+    },
+    {
+      "type": "table",
+      "title": "Top-spending features",
+      "description": "Over the time range. Model calls are requests that reached a model (failed ones too); cache hits called none.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT app_id AS app, feature,\n  sum(requests) AS model_calls,\n  sum(cache_hits) AS cache_hits,\n  sum(prompt_tokens) AS prompt_tokens,\n  sum(completion_tokens) AS completion_tokens,\n  sum(cost_nano_usd) / 1e9 AS spend,\n  sum(saved_nano_usd) / 1e9 AS saved,\n  sum(cost_nano_usd) / 1e9 / nullif(sum(requests), 0) AS cost_per_call\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})\nGROUP BY 1, 2\nORDER BY spend DESC\nLIMIT 25"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "app"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "App"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "feature"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Feature"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "model_calls"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Model calls"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cache_hits"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Cache hits"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "prompt_tokens"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Prompt tokens"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "completion_tokens"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Completion tokens"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "spend"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Spend"
+              },
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "decimals",
+                "value": 4
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "saved"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Saved by cache"
+              },
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "decimals",
+                "value": 4
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cost_per_call"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Cost per call"
+              },
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "decimals",
+                "value": 6
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "sortBy": []
+      },
+      "id": 9,
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Saved by cache per day",
+      "description": "What the cache's answers would have cost, by app.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT day::timestamp AT TIME ZONE '${budget_tz}' AS time, app_id AS metric, sum(saved_nano_usd) / 1e9 AS value\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})\nGROUP BY 1, 2\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "decimals": 4,
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 10,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 29
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Cost saved by cache per day",
+      "description": "Saved as a share of what the day would have cost without the cache.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "ledger"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "ledger"
+          },
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT day::timestamp AT TIME ZONE '${budget_tz}' AS time, sum(saved_nano_usd)::float8 / nullif(sum(saved_nano_usd) + sum(cost_nano_usd), 0) AS saved_share\nFROM usage_daily\nWHERE day BETWEEN ($__timeFrom()::timestamptz AT TIME ZONE '${budget_tz}')::date AND ($__timeTo()::timestamptz AT TIME ZONE '${budget_tz}')::date AND app_id IN (${app:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 11,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 29
+      }
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+# The dashboards are files in the repo, so a change in Grafana's editor can't be saved over them:
+# export the JSON (Share > Export) and replace the file instead.
+apiVersion: 1
+
+providers:
+  - name: gateway
+    folder: LLM Gateway
+    type: file
+    allowUiUpdates: false
+    disableDeletion: true
+    updateIntervalSeconds: 10
+    options:
+      path: /etc/grafana/dashboards

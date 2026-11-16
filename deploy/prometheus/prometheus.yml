@@ -1,0 +1,16 @@
+# Local development: Prometheus runs on the host network (docker-compose.yml) and scrapes the
+# gateway at uvicorn's default address. Add a target per gateway process: each has its own
+# metrics (one uvicorn worker per container, see observability/metrics.py).
+global:
+  # Short for a demo that switches a provider off live: the dashboards react within ~30 s.
+  # Grafana's Prometheus data source sets timeInterval to the same value.
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: gateway
+    static_configs:
+      - targets: ["localhost:8000"]

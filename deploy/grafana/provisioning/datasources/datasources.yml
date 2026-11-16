@@ -1,0 +1,27 @@
+# Grafana runs on the host network (docker-compose.yml), like Prometheus and the gateway.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 5s  # the scrape interval: $__rate_interval is computed from it
+
+  # The usage ledger (usage_daily) and the apps' budgets: the record of spend, the same numbers
+  # the budgets are enforced on. A read-only login: deploy/postgres/ledger-reader.sql.
+  - name: Ledger
+    uid: ledger
+    type: grafana-postgresql-datasource
+    url: 127.0.0.1:5433
+    user: ledger_reader
+    secureJsonData:
+      password: $LEDGER_READER_PASSWORD
+    jsonData:
+      database: gateway
+      sslmode: disable  # local only; a real deploy uses require or verify-full
+      postgresVersion: 1800
+      maxOpenConns: 5

@@ -1,0 +1,107 @@
+# Each alert is a failure mode the gateway hides from its clients by design (fallbacks, fail-open
+# limits and cache), so nobody would notice it from the outside. Tested with promtool:
+# alerts.test.yml. A rate needs two samples in its window, so windows are at least 1m (12
+# scrapes); "for" makes a condition hold that long before the alert fires.
+groups:
+  - name: gateway
+    rules:
+      - alert: GatewayDown
+        expr: up{job="gateway"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway {{ $labels.instance }} can't be scraped"
+
+      # The availability target is 99.5%. The traffic floor keeps one failure among a handful
+      # of requests from paging.
+      - alert: GatewayErrorRateHigh
+        expr: |
+          sum(rate(gateway_requests_total{route=~"/v1/.*", status=~"5.."}[5m]))
+            / sum(rate(gateway_requests_total{route=~"/v1/.*"}[5m])) > 0.005
+          and sum(rate(gateway_requests_total{route=~"/v1/.*"}[5m])) > 0.2
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 0.5% of gateway requests are failing with a 5xx"
+
+      # The target is p95 under 30 ms for requests that call a model. The histogram has a bucket
+      # edge at exactly 0.03, so the share over 30 ms is counted, not interpolated: more than 5%
+      # over it is a p95 over it.
+      - alert: GatewayAddedLatencyHigh
+        expr: |
+          1 - sum(rate(gateway_overhead_seconds_bucket{cache!="hit", le="0.03"}[5m]))
+                / sum(rate(gateway_overhead_seconds_count{cache!="hit"}[5m])) > 0.05
+          and sum(rate(gateway_overhead_seconds_count{cache!="hit"}[5m])) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The gateway adds more than 30 ms to over 5% of model calls"
+
+      # Every attempt counts, retries and fallbacks included: the provider's own error rate,
+      # which the requests' outcomes hide once a fallback answers. "interrupted" is the client
+      # leaving, not the provider failing.
+      - alert: GatewayProviderErrorsHigh
+        expr: |
+          sum by (provider, model) (rate(gateway_llm_attempts_total{outcome!~"ok|interrupted"}[5m]))
+            / sum by (provider, model) (rate(gateway_llm_attempts_total[5m])) > 0.1
+          and sum by (provider, model) (rate(gateway_llm_attempts_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.provider }}/{{ $labels.model }}: more than 10% of calls fail"
+
+      # An open circuit stops the calls, so the error rate above goes quiet while the model is
+      # out. This fires once a circuit hasn't closed for 5 minutes and was open in that time: a
+      # circuit left half-open because no request came to try it doesn't count.
+      - alert: GatewayModelOutOfRotation
+        expr: |
+          max by (provider, model) (
+            max_over_time(gateway_circuit_state[5m]) == 2
+            and min_over_time(gateway_circuit_state[5m]) >= 1
+          )
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.provider }}/{{ $labels.model }} has been out of rotation for 5 minutes"
+
+      # Rate limits fail open: while Redis fails, requests go through unchecked.
+      - alert: GatewayRateLimitsUnchecked
+        expr: sum by (app) (increase(gateway_rate_limit_checks_total{result="unavailable"}[1m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Requests from {{ $labels.app }} pass without rate-limit checks (Redis failing)"
+
+      # The cache fails open too: answers still come, but every request pays for a model call.
+      - alert: GatewayCacheUnavailable
+        expr: sum(increase(gateway_cache_requests_total{result="unavailable"}[1m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The response cache is unavailable: every request goes to a model"
+
+      # Budgets fail closed: an app with a budget gets 503s while they can't be checked.
+      - alert: GatewayBudgetChecksFailing
+        expr: sum by (app) (increase(gateway_budget_checks_total{result="unavailable"}[1m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Requests from {{ $labels.app }} are refused: its budget can't be checked"
+
+      # The counter goes up once per app and period, across all processes, when the spend first
+      # reaches 80%. The alert fires for 15 minutes, long enough to be sent once. The gateway
+      # creates each series at 0 (metrics.watch_budget): increase() needs a sample before the
+      # increment, so a series that first appeared at 1 would never fire.
+      - alert: GatewayBudgetAt80Percent
+        expr: sum by (app, period) (increase(gateway_budget_alerts_total[15m])) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.app }} has spent 80% of its {{ $labels.period }} budget"

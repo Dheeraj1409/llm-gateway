@@ -1,0 +1,206 @@
+# promtool test rules alerts.test.yml  (see deploy/README.md)
+# Series values: "0+10x20" is 0, 10, 20, ... (21 samples, one per interval); "1x5" is six 1s.
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+
+tests:
+  - name: a gateway that stops answering scrapes for a minute is down
+    interval: 1m
+    input_series:
+      - series: 'up{job="gateway", instance="gw:8000"}'
+        values: "1 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: GatewayDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: GatewayDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: gateway, instance: "gw:8000"}
+            exp_annotations: {summary: "Gateway gw:8000 can't be scraped"}
+
+  - name: 1% of requests failing for 5 minutes fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_requests_total{route="/v1/chat/completions", status="200"}'
+        values: "0+100x20"
+      - series: 'gateway_requests_total{route="/v1/chat/completions", status="502", error="provider_error"}'
+        values: "0+1x20"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: GatewayErrorRateHigh
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: GatewayErrorRateHigh
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations: {summary: "More than 0.5% of gateway requests are failing with a 5xx"}
+
+  - name: one failure among a handful of requests doesn't fire
+    interval: 1m
+    input_series:
+      - series: 'gateway_requests_total{route="/v1/chat/completions", status="200"}'
+        values: "0+5x20"
+      - series: 'gateway_requests_total{route="/v1/chat/completions", status="502", error="provider_error"}'
+        values: "0+1x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayErrorRateHigh
+        exp_alerts: []
+
+  - name: 10% of model calls over 30 ms for 10 minutes fires, however fast the cache hits are
+    interval: 1m
+    input_series:
+      - series: 'gateway_overhead_seconds_bucket{endpoint="chat", stream="false", cache="miss", le="0.03"}'
+        values: "0+54x30"
+      - series: 'gateway_overhead_seconds_count{endpoint="chat", stream="false", cache="miss"}'
+        values: "0+60x30"
+      - series: 'gateway_overhead_seconds_bucket{endpoint="chat", stream="false", cache="hit", le="0.03"}'
+        values: "0+60x30"
+      - series: 'gateway_overhead_seconds_count{endpoint="chat", stream="false", cache="hit"}'
+        values: "0+60x30"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: GatewayAddedLatencyHigh
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: GatewayAddedLatencyHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: "The gateway adds more than 30 ms to over 5% of model calls"}
+
+  - name: slow cache hits don't count, and 3% of model calls over 30 ms is within target
+    interval: 1m
+    input_series:
+      - series: 'gateway_overhead_seconds_bucket{endpoint="chat", stream="false", cache="miss", le="0.03"}'
+        values: "0+58x30"
+      - series: 'gateway_overhead_seconds_count{endpoint="chat", stream="false", cache="miss"}'
+        values: "0+60x30"
+      - series: 'gateway_overhead_seconds_bucket{endpoint="chat", stream="false", cache="hit", le="0.03"}'
+        values: "0+0x30"
+      - series: 'gateway_overhead_seconds_count{endpoint="chat", stream="false", cache="hit"}'
+        values: "0+60x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: GatewayAddedLatencyHigh
+        exp_alerts: []
+
+  - name: a model failing 1 call in 6 fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_llm_attempts_total{endpoint="chat", provider="ollama", model="llama3.2", outcome="ok"}'
+        values: "0+50x20"
+      - series: 'gateway_llm_attempts_total{endpoint="chat", provider="ollama", model="llama3.2", outcome="server"}'
+        values: "0+10x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayProviderErrorsHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, provider: ollama, model: llama3.2}
+            exp_annotations: {summary: "ollama/llama3.2: more than 10% of calls fail"}
+
+  - name: clients leaving mid-stream aren't provider errors
+    interval: 1m
+    input_series:
+      - series: 'gateway_llm_attempts_total{endpoint="chat", provider="ollama", model="llama3.2", outcome="ok"}'
+        values: "0+50x20"
+      - series: 'gateway_llm_attempts_total{endpoint="chat", provider="ollama", model="llama3.2", outcome="interrupted"}'
+        values: "0+30x20"
+      - series: 'gateway_llm_attempts_total{endpoint="chat", provider="ollama", model="llama3.2", outcome="server"}'
+        values: "0+3x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayProviderErrorsHigh
+        exp_alerts: []
+
+  - name: a circuit that keeps failing its trials is out of rotation; one left half-open isn't
+    interval: 1m
+    input_series:
+      # opens at 1m, its trials fail (half-open, open again) until it closes at 11m
+      - series: 'gateway_circuit_state{job="gateway", instance="gw:8000", provider="ollama", model="llama3.2"}'
+        values: "0 2 2 1 2 2 2 2 2 1 2 0 0 0 0 0 0"
+      # open for a minute, then half-open with no request to try it
+      - series: 'gateway_circuit_state{job="gateway", instance="gw:8000", provider="ollama", model="gemma3:270m"}'
+        values: "0 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: GatewayModelOutOfRotation
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: GatewayModelOutOfRotation
+        exp_alerts:
+          - exp_labels: {severity: warning, provider: ollama, model: llama3.2}
+            exp_annotations: {summary: "ollama/llama3.2 has been out of rotation for 5 minutes"}
+      - eval_time: 12m
+        alertname: GatewayModelOutOfRotation
+        exp_alerts: []
+
+  - name: rate limits unchecked for 2 minutes fire; a blip doesn't
+    interval: 15s
+    input_series:
+      - series: 'gateway_rate_limit_checks_total{app="blog-writer", result="unavailable"}'
+        values: "0+1x40"
+      - series: 'gateway_rate_limit_checks_total{app="careerpilot", result="unavailable"}'
+        values: "0 1x40"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GatewayRateLimitsUnchecked
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: GatewayRateLimitsUnchecked
+        exp_alerts:
+          - exp_labels: {severity: warning, app: blog-writer}
+            exp_annotations:
+              summary: "Requests from blog-writer pass without rate-limit checks (Redis failing)"
+      - eval_time: 5m
+        alertname: GatewayRateLimitsUnchecked
+        exp_alerts:
+          - exp_labels: {severity: warning, app: blog-writer}
+            exp_annotations:
+              summary: "Requests from blog-writer pass without rate-limit checks (Redis failing)"
+
+  - name: a cache unavailable for 5 minutes fires
+    interval: 15s
+    input_series:
+      - series: 'gateway_cache_requests_total{app="blog-writer", feature="faq", result="unavailable"}'
+        values: "0+1x40"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: GatewayCacheUnavailable
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: GatewayCacheUnavailable
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: "The response cache is unavailable: every request goes to a model"}
+
+  - name: budget checks failing for a minute fire
+    interval: 15s
+    input_series:
+      - series: 'gateway_budget_checks_total{app="blog-writer", result="unavailable"}'
+        values: "0+2x20"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: GatewayBudgetChecksFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, app: blog-writer}
+            exp_annotations: {summary: "Requests from blog-writer are refused: its budget can't be checked"}
+
+  - name: a budget reaching 80% fires for 15 minutes
+    interval: 1m
+    input_series:
+      - series: 'gateway_budget_alerts_total{job="gateway", instance="gw:8000", app="blog-writer", period="daily"}'
+        values: "0 0 0 1x30"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: GatewayBudgetAt80Percent
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GatewayBudgetAt80Percent
+        exp_alerts:
+          - exp_labels: {severity: info, app: blog-writer, period: daily}
+            exp_annotations: {summary: "blog-writer has spent 80% of its daily budget"}
+      - eval_time: 20m
+        alertname: GatewayBudgetAt80Percent
+        exp_alerts: []

@@ -274,6 +274,18 @@ def alerts(period: str) -> float:
     return REGISTRY.get_sample_value("gateway_budget_alerts_total", labels) or 0.0
 
 
+async def test_a_budgeted_apps_alert_series_exists_at_zero_from_its_first_check() -> None:
+    """The alert rule needs a sample before the first increment to see it."""
+    guard = BudgetGuard(cast(Redis, BrokenScripts()), FakeSeed(), timeout_s=0.05)
+    labels = {"app": "watched", "period": "monthly"}
+    assert REGISTRY.get_sample_value("gateway_budget_alerts_total", labels) is None
+    with pytest.raises(BudgetRefused):
+        await guard.reserve("watched", Budgets(monthly=DOLLAR), 1, now())
+    assert REGISTRY.get_sample_value("gateway_budget_alerts_total", labels) == 0.0
+    no_daily = {"app": "watched", "period": "daily"}
+    assert REGISTRY.get_sample_value("gateway_budget_alerts_total", no_daily) is None
+
+
 @needs_redis
 async def test_reaching_80_percent_alerts_once_per_period(guard: BudgetGuard) -> None:
     before = alerts("daily")

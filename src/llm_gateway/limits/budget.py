@@ -239,6 +239,8 @@ class BudgetGuard:
         counters = _counters(app_id, budgets, now)
         if not counters:
             return BudgetReservation(None)
+        for counter in counters:
+            metrics.watch_budget(app_id, counter.period.name)
         if self._skipping():
             raise _unavailable()
         reply = await self._try_reserve(counters, cost)

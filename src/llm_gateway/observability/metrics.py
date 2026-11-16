@@ -78,7 +78,7 @@ BUDGET = Counter(
 BUDGET_ALERTS = Counter(
     "gateway_budget_alerts",
     "Budgets whose spend reached 80% for the first time in their period (counted once across "
-    "all processes): what to alert the app's owner on.",
+    "all processes): what to alert the app's owner on. Each series starts at 0 (watch_budget).",
     ["app", "period"],
 )
 # Latency histograms count successful requests only: a fast failure would pull the
@@ -91,14 +91,16 @@ DURATION = Histogram(
 )
 TTFT = Histogram(
     "gateway_llm_ttft_seconds",
-    "Streams: time from arrival to the first byte of the body (time to first token).",
+    "Streams: time from arrival to the first text sent (content or tool call arguments): the "
+    "time to first word. A chunk without text, such as the role, doesn't count.",
     ["provider", "model"],
     buckets=(0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 5, 10),
 )
 OVERHEAD = Histogram(
     "gateway_overhead_seconds",
     "Added latency: request time minus the time spent waiting on the provider. cache: hit, "
-    "miss (looked up, then called a model; the 30 ms target is for these), or none.",
+    "miss (looked up, then called a model) or none (called a model without a lookup). The "
+    "30 ms p95 target is for the requests that call a model: miss and none.",
     ["endpoint", "stream", "cache"],
     # Dense around the 30 ms p95 target, with a bucket edge exactly on it: the share of
     # requests within target is then exact (le="0.03"), not interpolated.
@@ -152,6 +154,7 @@ CACHE_SIMILARITY = Histogram(
 )
 
 _features: dict[str, set[str]] = {}
+_budgets_watched: set[tuple[str, str]] = set()
 
 
 def record(x: "Exchange") -> None:
@@ -234,6 +237,15 @@ def _record_cache(x: "Exchange") -> None:
     if x.status == 200:
         stream = "true" if ctx.stream else "false"
         OVERHEAD.labels(ctx.endpoint, stream, "hit").observe(x.timeline.overhead_ns() / 1e9)
+
+
+def watch_budget(app: str, period: str) -> None:
+    """Creates the app's budget alert series at 0, before its first alert. Prometheus sees an
+    increase only between two samples, so a series that first appeared at 1 would never fire
+    the alert (deploy/prometheus/alerts.yml)."""
+    if (app, period) not in _budgets_watched:
+        _budgets_watched.add((app, period))
+        BUDGET_ALERTS.labels(app, period)
 
 
 def feature_label(app: str, feature: str) -> str:
