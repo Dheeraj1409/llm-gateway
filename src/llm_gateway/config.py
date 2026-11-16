@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -39,6 +40,13 @@ class Settings(BaseSettings):
     provider_connect_timeout_s: float = 5.0
     provider_read_timeout_s: float = 60.0
     provider_max_connections: int = 500  # per provider; see providers/http.py
+
+    # The semantic cache's embedding model (cache/embedder.py), fetched with
+    # `gateway-admin fetch-embedder`. Without it, semantic features are matched exactly.
+    # Its directory name names the cache's vector index: a new model gets a new name.
+    cache_embedder_dir: Path = Path("models/all-minilm-l6-v2-quint8")
+    # Embeddings run at once, one CPU core each; as many more may wait, the rest skip the search.
+    cache_embed_workers: int = Field(default=2, gt=0)
 
     # Traces go out over OTLP/HTTP only when the endpoint is set. See .env.example for Langfuse.
     otlp_traces_endpoint: str | None = None

@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from llm_gateway.cache.policy import CachePolicy
 from llm_gateway.limits.budget import Budgets
 from llm_gateway.limits.rate import RateLimits
 from llm_gateway.routing.rules import RoutingRule
@@ -29,13 +30,14 @@ _DISPLAY_LENGTH = len(PREFIX) + 8
 @dataclass(frozen=True, slots=True)
 class AppKey:
     """The authenticated caller: which key, the app it belongs to, and that app's limits,
-    budgets and routing rules."""
+    budgets, routing rules and cache rules."""
 
     key_id: UUID
     app_id: str
     limits: RateLimits = RateLimits()
     budgets: Budgets = Budgets()
     routing: Mapping[str, RoutingRule] = field(default_factory=dict[str, RoutingRule])  # by feature
+    caching: Mapping[str, CachePolicy] = field(default_factory=dict[str, CachePolicy])  # by feature
 
 
 @dataclass(frozen=True, slots=True)

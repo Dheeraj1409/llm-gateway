@@ -122,6 +122,13 @@ def _root_attributes(x: Exchange) -> dict[str, Any]:
             attributes["gateway.experiment"] = ctx.experiment
         if ctx.circuit_open:
             attributes["gateway.circuit_open"] = ctx.circuit_open
+        if ctx.cache is not None:
+            attributes["gateway.cache"] = ctx.cache
+        if ctx.cache_similarity is not None:
+            attributes["gateway.cache.similarity"] = ctx.cache_similarity
+        if ctx.cache_hit is not None:
+            attributes["gateway.cache.source"] = ctx.cache_hit.source
+            attributes["gen_ai.response.model"] = ctx.cache_hit.model
     return attributes
 
 

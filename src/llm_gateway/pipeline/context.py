@@ -1,6 +1,11 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
+from llm_gateway.cache.entry import Entry
+from llm_gateway.cache.policy import DEFAULT_POLICY, CachePolicy
+from llm_gateway.cache.policy import Option as CacheOption
+from llm_gateway.cache.policy import Result as CacheResult
+from llm_gateway.cache.policy import Semantic as CacheSemantic
 from llm_gateway.limits.budget import Budgets, BudgetStatus
 from llm_gateway.limits.rate import LimitName, RateLimits, Status
 from llm_gateway.observability.timeline import LLM_STEP, Timeline
@@ -28,6 +33,8 @@ class RequestContext:
     limits: RateLimits = RateLimits()  # the app's, cached with its key
     budgets: Budgets = Budgets()  # the app's, cached with its key
     rule: RoutingRule | None = None  # the app's rule for this feature, cached with its key
+    cache_policy: CachePolicy = DEFAULT_POLICY  # the feature's, cached with the app's key
+    cache_option: CacheOption = "auto"  # the request's gateway.cache
 
     prompt_estimate: int = 0  # our count before the call (limits/tokens.py): routing, limits
     route: RouteSource | None = None  # set once routed: whether the rule or the request chose
@@ -36,6 +43,12 @@ class RequestContext:
     rate_limit: Status | LimitName | None = None
     # None: the app has no budgets. Else "ok", or why it was refused.
     budget: BudgetStatus | None = None
+
+    # None: not a chat request, or it didn't get as far as the cache. See cache/policy.py.
+    cache: CacheResult | None = None
+    cache_semantic: CacheSemantic | None = None  # semantic features: searched, or why not
+    cache_similarity: float | None = None  # the served entry's, or else the nearest one's
+    cache_hit: Entry | None = None  # the answer served
 
     circuit_open: list[str] = field(default_factory=list)  # models skipped: out of rotation
     attempt_errors: list[str] = field(default_factory=list)  # each failed attempt's detail
@@ -52,6 +65,7 @@ class RequestContext:
     upstream_error: UpstreamErrorKind | None = None
     upstream_detail: str | None = None  # can hold the provider's own message, so logs only
     output_chars: int = 0  # streamed so far: the output estimate if no usage chunk arrives
+    output_text: list[str] = field(default_factory=list[str])  # streamed content, in pieces
     cost: int | None = None  # nano-dollars charged; set once the request has settled
 
     @property

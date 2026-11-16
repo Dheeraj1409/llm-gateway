@@ -27,6 +27,7 @@ from tests.fakes import (
     admission,
     chat_request,
     gateway_app,
+    unreachable_cache,
 )
 
 FREE = Price(0)
@@ -276,7 +277,7 @@ async def test_a_trial_stream_holds_its_slot_until_the_client_leaves() -> None:
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "app", "u1", "default")
     req = chat_request(stream=True)
 
-    events = await chat.open_stream(ctx, req, router, admission())
+    events = await chat.open_stream(ctx, req, router, admission(), unreachable_cache())
     await anext(events)
     assert circuit.acquire() is None  # the trial is this stream, still going
     await events.aclose()  # the client left

@@ -10,11 +10,14 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from llm_gateway.auth import keys, queries
-from llm_gateway.db import metadata
+from llm_gateway.cache import queries as caching
+from llm_gateway.cache.policy import CachePolicy
+from llm_gateway.db import cache_rules, metadata
 from llm_gateway.limits.budget import Budgets
 from llm_gateway.limits.rate import RateLimits
 from llm_gateway.routing import queries as routing
@@ -147,3 +150,48 @@ async def test_the_schema_rejects_a_bad_rule(
 ) -> None:
     with pytest.raises(IntegrityError):
         await routing.set_rule(engine, app_id, feature, rule)
+
+
+async def test_a_key_brings_its_apps_cache_rules_only(engine: AsyncEngine) -> None:
+    await queries.create_app(engine, "careerpilot")
+    faq = CachePolicy("semantic", "app", 0.95, 600)
+    await caching.set_policy(engine, "blog-writer", "faq", faq)
+    await caching.set_policy(engine, "blog-writer", "draft", CachePolicy("off"))
+    await caching.set_policy(engine, "careerpilot", "match", CachePolicy(scope="app"))
+    _, secret = await queries.create_key(engine, "blog-writer", "prod")
+    found = await queries.find_active_key(engine, keys.digest(secret))
+    assert found is not None
+    assert found.caching == {"faq": faq, "draft": CachePolicy("off")}
+    assert found.routing == {} and found.limits == RateLimits()  # columns still line up
+
+
+async def test_setting_a_cache_rule_replaces_it_and_none_deletes_it(engine: AsyncEngine) -> None:
+    await caching.set_policy(engine, "blog-writer", "faq", CachePolicy(ttl_s=60))
+    await caching.set_policy(engine, "blog-writer", "faq", CachePolicy("semantic", similarity=0.9))
+    expected = {"faq": CachePolicy("semantic", similarity=0.9)}
+    assert await caching.list_policies(engine, "blog-writer") == expected
+    await caching.set_policy(engine, "blog-writer", "faq", None)
+    assert await caching.list_policies(engine, "blog-writer") == {}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"app_id": "nope"},  # no such app
+        {"feature": "Not.A.Slug"},
+        {"mode": "fuzzy"},
+        {"scope": "everyone"},
+        {"mode": "semantic", "similarity": None},
+        {"similarity": 1.5},
+        {"ttl_s": 0},
+        {"ttl_s": 31 * 24 * 3600},
+    ],
+)
+async def test_the_schema_rejects_a_bad_cache_rule(
+    engine: AsyncEngine, values: dict[str, object]
+) -> None:
+    row = {"app_id": "blog-writer", "feature": "faq", "mode": "semantic", "scope": "user"}
+    row |= {"similarity": 0.9, "ttl_s": 60}
+    with pytest.raises(IntegrityError):
+        async with engine.begin() as conn:
+            await conn.execute(insert(cache_rules).values(row | values))

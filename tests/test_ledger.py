@@ -90,7 +90,7 @@ async def test_a_failed_write_keeps_the_totals_for_the_next_flush() -> None:
         await usage.flush()
         usage.record(key(), 1, 0, 60)
         await usage.flush()
-    assert usage.unwritten() == {key(): (2, 6, 2, 480)}
+    assert usage.unwritten() == {key(): (2, 6, 2, 480, 0, 0)}
     assert [log["event"] for log in logs] == ["ledger.write_failed"]  # once per outage
 
 
@@ -101,3 +101,19 @@ async def test_closing_writes_what_is_left(engine: AsyncEngine) -> None:
     usage.record(key(), 5, 2, 420)
     await usage.aclose()
     assert await rows(engine) == {key(): (1, 5, 2, 420)}
+
+
+@needs_postgres
+async def test_cache_hits_add_up_apart_from_the_requests(engine: AsyncEngine) -> None:
+    usage = UsageLedger(engine)
+    usage.record(key(), 5, 2, 420)
+    usage.record_hit(key(), saved_nano_usd=420)
+    usage.record_hit(key(), saved_nano_usd=420)
+    assert usage.unwritten() == {key(): (1, 5, 2, 420, 2, 840)}
+    await usage.flush()
+    c = usage_daily.c
+    stmt = select(c.requests, c.cost_nano_usd, c.cache_hits, c.saved_nano_usd)
+    async with engine.connect() as conn:
+        assert (await conn.execute(stmt)).one() == (1, 420, 2, 840)
+    day, _ = periods(datetime(2026, 11, 16, 9, tzinfo=UTC))
+    assert await ledger.spent(engine, "blog-writer", (day,)) == [420]  # hits cost nothing

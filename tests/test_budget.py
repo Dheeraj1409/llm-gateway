@@ -49,6 +49,7 @@ from tests.fakes import (
     idle_ledger,
     key_store,
     unreachable_budgets,
+    unreachable_cache,
     unreachable_limiter,
 )
 
@@ -461,7 +462,7 @@ async def test_a_request_is_charged_its_cost(redis: Redis, spans: InMemorySpanEx
     assert line["budget"] == "ok" and line["cost_usd"] == CHAT_COST / DOLLAR
     assert cost_metric() == pytest.approx(before + CHAT_COST / DOLLAR)
     key = (today(), "test-app", "default", "ollama", "llama3.2")
-    assert usage.unwritten() == {key: (1, 5, 2, CHAT_COST)}
+    assert usage.unwritten() == {key: (1, 5, 2, CHAT_COST, 0, 0)}
     by_kind = {span.kind: span.attributes or {} for span in spans.get_finished_spans()}
     assert by_kind[SpanKind.SERVER]["gateway.budget"] == "ok"
     assert by_kind[SpanKind.CLIENT]["gen_ai.usage.cost"] == CHAT_COST / DOLLAR
@@ -475,7 +476,7 @@ async def test_a_request_is_charged_once() -> None:
     ctx.prompt_tokens, ctx.completion_tokens = 5, 2
     ticket.settle(ctx, generated=False)
     ticket.settle(ctx, generated=True)
-    assert list(usage.unwritten().values()) == [(1, 5, 2, CHAT_COST)]
+    assert list(usage.unwritten().values()) == [(1, 5, 2, CHAT_COST, 0, 0)]
 
 
 async def test_a_request_that_reached_no_model_is_not_recorded() -> None:
@@ -528,8 +529,8 @@ async def test_every_request_that_reaches_a_model_is_recorded_in_the_ledger() ->
 
     assert usage.unwritten() == {
         # Two requests reached llama3.2; the failed one cost nothing.
-        (today(), "test-app", "summarize", "ollama", "llama3.2"): (2, 5, 2, CHAT_COST),
-        (today(), "test-app", "default", "ollama", "nomic-embed-text"): (1, 1, 0, 8),
+        (today(), "test-app", "summarize", "ollama", "llama3.2"): (2, 5, 2, CHAT_COST, 0, 0),
+        (today(), "test-app", "default", "ollama", "nomic-embed-text"): (1, 1, 0, 8, 0, 0),
     }
 
 
@@ -539,7 +540,11 @@ async def test_a_stream_is_charged_its_usage_or_an_estimate(read: int) -> None:
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "test-app", "u1", "default")
     router = fake_router(FakeProvider())
     events = await chat.open_stream(
-        ctx, chat_request(stream=True), router, admission(unreachable_limiter(), usage=usage)
+        ctx,
+        chat_request(stream=True),
+        router,
+        admission(unreachable_limiter(), usage=usage),
+        unreachable_cache(),
     )
     for _ in range(read):
         await anext(events)
@@ -549,4 +554,4 @@ async def test_a_stream_is_charged_its_usage_or_an_estimate(read: int) -> None:
     cost = (prompt + completion) * 60
     assert ctx.cost == cost
     key = (today(), "test-app", "default", "ollama", "llama3.2")
-    assert usage.unwritten() == {key: (1, prompt, completion, cost)}
+    assert usage.unwritten() == {key: (1, prompt, completion, cost, 0, 0)}

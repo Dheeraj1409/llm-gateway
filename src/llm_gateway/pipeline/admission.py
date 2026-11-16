@@ -4,10 +4,14 @@ to the ledger.
 
 Budgets go first. A request they refuse (the app is out of money, which waiting a minute won't
 fix) then uses no rate-limit quota; one the rate limits refuse gives its budget back.
+
+A cache hit is never admitted: it costs no money and no provider capacity. It is only recorded
+in the ledger, with what it saved.
 """
 
 from datetime import date, datetime, tzinfo
 
+from llm_gateway.cache.entry import Entry
 from llm_gateway.limits import tokens
 from llm_gateway.limits.budget import BudgetGuard, BudgetRefused, BudgetReservation
 from llm_gateway.limits.ledger import UsageLedger
@@ -70,6 +74,13 @@ class Admission:
             budget.settle(0)
             raise
         return Ticket(self._ledger, rate, budget, now.date())
+
+    def record_cache_hit(self, ctx: RequestContext, entry: Entry) -> None:
+        """Counts the hit on the ledger day it is served, under the model that wrote the
+        answer, as saving what that call cost."""
+        day = datetime.now(self._timezone).date()
+        key = (day, ctx.app_id, ctx.feature, entry.provider, entry.model)
+        self._ledger.record_hit(key, saved_nano_usd=entry.cost)
 
     async def drain(self) -> None:
         """Waits for the settlements in flight. Called at shutdown."""

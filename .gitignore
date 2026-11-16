@@ -12,3 +12,4 @@ wheels/
 # Environment
 .env
 notes/
+models/

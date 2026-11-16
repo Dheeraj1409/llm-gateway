@@ -66,6 +66,8 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
             fields["experiment"] = ctx.experiment
         if ctx.circuit_open:
             fields["circuit_open"] = ctx.circuit_open
+        if ctx.cache is not None:
+            fields |= _cache_fields(x)
     if (ctx := x.routed) is not None:
         fields |= {
             "provider": ctx.provider,
@@ -96,3 +98,26 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
         log.warning("request", **fields)
     else:
         log.info("request", **fields)
+
+
+def _cache_fields(x: Exchange) -> dict[str, Any]:
+    ctx = x.ctx
+    assert ctx is not None
+    fields: dict[str, Any] = {"cache": ctx.cache}
+    if ctx.cache_semantic is not None:
+        fields["cache_semantic"] = ctx.cache_semantic
+    if ctx.cache_similarity is not None:
+        fields["cache_similarity"] = round(ctx.cache_similarity, 4)
+    if (hit := ctx.cache_hit) is not None:
+        # No model was called: the model is the one that wrote the answer, at request `source`.
+        t = x.timeline
+        fields |= {
+            "provider": hit.provider,
+            "model": hit.model,
+            "cache_source": hit.source,
+            "cost_usd": 0.0,
+            "saved_usd": hit.cost / NANO_PER_USD,
+            "read_body_ms": ms(t.step_ns(READ_BODY_STEP)),
+            "overhead_ms": ms(t.overhead_ns()),
+        }
+    return fields

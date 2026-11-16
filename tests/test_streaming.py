@@ -18,6 +18,7 @@ from tests.fakes import (
     chat_request,
     fake_router,
     gateway_app,
+    unreachable_cache,
 )
 
 pytestmark = pytest.mark.anyio
@@ -94,14 +95,16 @@ async def test_event_stream_response_closes_its_body_when_a_write_fails() -> Non
             raise OSError("client went away")
 
     with pytest.raises(OSError):
-        await EventStreamResponse(events())(http_scope("/"), receive, send)
+        await EventStreamResponse(events(), {})(http_scope("/"), receive, send)
     assert closed
 
 
 async def test_closing_the_relay_early_closes_the_upstream_stream() -> None:
     fake = FakeProvider()
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "test-app", "u1", "default")
-    events = await chat.open_stream(ctx, chat_request(stream=True), fake_router(fake), admission())
+    events = await chat.open_stream(
+        ctx, chat_request(stream=True), fake_router(fake), admission(), unreachable_cache()
+    )
     await anext(events)
     await events.aclose()  # what the response does when the client leaves mid-write
     assert fake.stream_closed

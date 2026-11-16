@@ -8,12 +8,19 @@
     gateway-admin budget blog-writer [--daily 5] [--monthly 100|none]
     gateway-admin route blog-writer [summarize] [--model lite|none]
                                     [--experiment llama3.2|none] [--percent 10]
+    gateway-admin cache blog-writer [faq] [--mode off|exact|semantic] [--scope user|app]
+                                    [--similarity 0.95] [--ttl 3600] [--reset]
+    gateway-admin purge-cache blog-writer [faq]
+    gateway-admin fetch-embedder
 
 `limits` shows the app's rate limits and changes the ones given; "none" removes a limit.
 `budget` does the same for its budgets (US dollars), and shows its spend in each period.
 `route` shows the app's routing rules and changes the feature's: --model replaces the model
 the requests name; --experiment sends --percent of the feature's users to another model
 (--percent alone ramps an experiment up or down).
+`cache` shows the app's cache rules and changes the feature's (cache/policy.py); --reset puts it
+back to the default. `purge-cache` deletes the app's cached answers, or one feature's, at once.
+`fetch-embedder` downloads the semantic cache's model to CACHE_EMBEDDER_DIR.
 
 Rotating a key without downtime: create a second key, deploy the app with it, wait until
 list-keys shows the old key's last use stop moving, then revoke the old key.
@@ -25,13 +32,19 @@ import sys
 from dataclasses import asdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from redis.asyncio import Redis
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from llm_gateway.auth import queries
+from llm_gateway.cache import embedder
+from llm_gateway.cache import queries as caching
+from llm_gateway.cache.policy import DEFAULT_POLICY, MAX_TTL_S, CachePolicy
+from llm_gateway.cache.store import CacheStore
 from llm_gateway.config import get_settings
 from llm_gateway.db import make_engine
 from llm_gateway.limits import ledger
@@ -42,7 +55,13 @@ from llm_gateway.routing.rules import Experiment, RoutingRule
 
 
 def main() -> None:
-    sys.exit(asyncio.run(_run(_parser().parse_args())))
+    args = _parser().parse_args()
+    if args.command == "fetch-embedder":
+        directory = get_settings().cache_embedder_dir
+        embedder.fetch(directory)
+        print(f"{embedder.MODEL_REPO} at {embedder.MODEL_REVISION[:12]} is in {directory}")
+        sys.exit(0)
+    sys.exit(asyncio.run(_run(args)))
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -68,6 +87,18 @@ def _parser() -> argparse.ArgumentParser:
     route.add_argument("--model", type=_model, default=_UNCHANGED, help="a tier, a model, none")
     route.add_argument("--experiment", type=_model, default=_UNCHANGED)
     route.add_argument("--percent", type=_percent, default=_UNCHANGED, help="1-99")
+    cache = commands.add_parser("cache", help="how each feature of an app is cached")
+    cache.add_argument("app_id")
+    cache.add_argument("feature", nargs="?")
+    cache.add_argument("--mode", choices=("off", "exact", "semantic"), default=_UNCHANGED)
+    cache.add_argument("--scope", choices=("user", "app"), default=_UNCHANGED)
+    cache.add_argument("--similarity", type=_similarity, default=_UNCHANGED, help="0-1, cosine")
+    cache.add_argument("--ttl", type=_ttl, default=_UNCHANGED, help="seconds")
+    cache.add_argument("--reset", action="store_true", help="back to the default")
+    purge = commands.add_parser("purge-cache", help="delete cached answers now")
+    purge.add_argument("app_id")
+    purge.add_argument("feature", nargs="?")
+    commands.add_parser("fetch-embedder", help="download the semantic cache's model")
     return parser
 
 
@@ -103,6 +134,22 @@ def _model(value: str) -> str | None:
     if value not in (names := build_catalog(get_settings()).names()):
         raise argparse.ArgumentTypeError(f"one of: {', '.join(sorted(names))}, none")
     return value
+
+
+def _similarity(value: str) -> float:
+    try:
+        similarity = float(value)
+    except ValueError:
+        similarity = 0.0
+    if not 0 < similarity <= 1:
+        raise argparse.ArgumentTypeError("a number above 0, at most 1")
+    return similarity
+
+
+def _ttl(value: str) -> int:
+    if not value.isdigit() or not 1 <= int(value) <= MAX_TTL_S:
+        raise argparse.ArgumentTypeError(f"seconds, from 1 to {MAX_TTL_S}")
+    return int(value)
 
 
 def _percent(value: str) -> int:
@@ -159,6 +206,10 @@ async def _command(engine: AsyncEngine, args: argparse.Namespace) -> int:
             return await _budget(engine, args)
         case "route":
             return await _route(engine, args)
+        case "cache":
+            return await _cache(engine, args)
+        case "purge-cache":
+            return await _purge(args)
         case _:
             raise AssertionError(args.command)
     return 0
@@ -229,3 +280,67 @@ def _describe(feature: str, rule: RoutingRule) -> str:
     if (e := rule.experiment) is not None:
         text += f"  experiment {e.model} for {e.percent}% of users"
     return text
+
+
+_CACHE_FLAGS = ("mode", "scope", "similarity", "ttl")
+
+
+async def _cache(engine: AsyncEngine, args: argparse.Namespace) -> int:
+    policies = await caching.list_policies(engine, args.app_id)
+    changes = {f: v for f in _CACHE_FLAGS if (v := getattr(args, f)) is not _UNCHANGED}
+    if args.feature is None:
+        if changes or args.reset:
+            print("error: name the feature to change", file=sys.stderr)
+            return 1
+        for feature, policy in policies.items():
+            print(_describe_cache(feature, policy))
+        print(f"other features: {_describe_cache('', DEFAULT_POLICY).strip()}")
+        return 0
+    if args.reset and changes:
+        print("error: --reset takes no other changes", file=sys.stderr)
+        return 1
+    if args.reset:
+        await caching.set_policy(engine, args.app_id, args.feature, None)
+        policies.pop(args.feature, None)
+    elif changes:
+        old = policies.get(args.feature, DEFAULT_POLICY)
+        try:
+            policy = CachePolicy(
+                _changed_value(args.mode, old.mode),
+                _changed_value(args.scope, old.scope),
+                _changed_value(args.similarity, old.similarity),
+                _changed_value(args.ttl, old.ttl_s),
+            )
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        await caching.set_policy(engine, args.app_id, args.feature, policy)
+        policies[args.feature] = policy
+    if args.reset or changes:
+        print(f"gateway processes apply the change within {get_settings().auth_cache_ttl_s:g} s")
+        print("entries already stored keep their TTL: purge-cache removes them now")
+    print(_describe_cache(args.feature, policies.get(args.feature, DEFAULT_POLICY)))
+    return 0
+
+
+def _changed_value(new: Any, old: Any) -> Any:
+    return old if new is _UNCHANGED else new
+
+
+def _describe_cache(feature: str, policy: CachePolicy) -> str:
+    text = f"{feature:<16} {policy.mode}"
+    if policy.mode != "off":
+        text += f", per {policy.scope}, ttl {policy.ttl_s} s"
+    if policy.similarity is not None:
+        text += f", similarity >= {policy.similarity:g}"
+    return text
+
+
+async def _purge(args: argparse.Namespace) -> int:
+    redis = Redis.from_url(get_settings().redis_url.get_secret_value())
+    try:
+        deleted = await CacheStore(redis, timeout_s=60).purge(args.app_id, args.feature)
+    finally:
+        await redis.aclose()
+    print(f"deleted {deleted} cached answers")
+    return 0

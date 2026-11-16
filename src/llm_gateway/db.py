@@ -7,6 +7,7 @@ from sqlalchemy import (
     Column,
     Date,
     DateTime,
+    Double,
     ForeignKey,
     Integer,
     LargeBinary,
@@ -21,6 +22,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from llm_gateway.cache.policy import MAX_TTL_S
 from llm_gateway.config import Settings
 
 # Constraint names are fixed, so a migration can always name the constraint it changes.
@@ -112,6 +114,28 @@ usage_daily = Table(
     Column("prompt_tokens", BigInteger, nullable=False),
     Column("completion_tokens", BigInteger, nullable=False),
     Column("cost_nano_usd", BigInteger, nullable=False),  # 10^-9 USD
+    # Answered from the cache: not in `requests`, and free. Saved: what the original calls cost.
+    Column("cache_hits", BigInteger, nullable=False, server_default="0"),
+    Column("saved_nano_usd", BigInteger, nullable=False, server_default="0"),
+)
+
+# The admin's cache rule for one feature of an app (cache/policy.py), read with the app's keys.
+cache_rules = Table(
+    "cache_rules",
+    metadata,
+    Column("app_id", Text, ForeignKey("apps.id"), primary_key=True),
+    Column("feature", Text, primary_key=True),
+    Column("mode", Text, nullable=False),  # off, exact, semantic
+    Column("scope", Text, nullable=False),  # user, app
+    Column("similarity", Double),  # cosine; semantic only
+    Column("ttl_s", Integer, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint(f"feature ~ '{FEATURE}'", name="feature_is_slug"),
+    CheckConstraint("mode IN ('off', 'exact', 'semantic')", name="mode_known"),
+    CheckConstraint("scope IN ('user', 'app')", name="scope_known"),
+    CheckConstraint("similarity > 0 AND similarity <= 1", name="similarity_range"),
+    CheckConstraint("mode <> 'semantic' OR similarity IS NOT NULL", name="semantic_threshold"),
+    CheckConstraint(f"ttl_s BETWEEN 1 AND {MAX_TTL_S}", name="ttl_range"),
 )
 
 

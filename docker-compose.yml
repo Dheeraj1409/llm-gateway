@@ -18,6 +18,11 @@ services:
 
   redis:
     image: redis:8
+    # Cached answers fill memory until they expire. Without a cap, a full Redis would refuse the
+    # budget counters' writes too (budgets fail closed: 503s). Every key the gateway writes has
+    # an expiry, so volatile-lru evicts the least recently used: cold cache entries first. An
+    # evicted budget counter is rebuilt from the ledger.
+    command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "volatile-lru"]
     ports:
       - "127.0.0.1:6379:6379"
     volumes:

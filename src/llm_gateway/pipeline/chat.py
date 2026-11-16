@@ -3,21 +3,22 @@
 The steps don't share an interface: a cache hit skips the rest, retries wrap only the provider
 call, and output guardrails may call the provider again. So each step is an explicit call:
 
-    route -> budgets, rate limits (pipeline/admission.py)
-          -> provider call (retries + fallback: pipeline/retry.py) -> settle
+    route -> cache lookup (pipeline/cache.py): a hit is the answer
+          -> budgets, rate limits (pipeline/admission.py)
+          -> provider call (retries + fallback: pipeline/retry.py) -> settle -> cache store
 
 Routing comes first because it does no I/O and can refuse the request (unknown model, too
 long): such a request then spends none of the caller's quota and never touches Redis. It also
-tells the budget check which model's price to reserve at.
+gives the cache the concrete model to key on, and the budget check the price to reserve at.
 
 The app key is already checked (api/auth.py) when these run. Later topics add, in order:
-input guardrails (12) before routing; a cache lookup (11) before the provider call, keyed on
-the routed model so an experiment's arms never share answers; output guardrails (13) and the
-cache write (11) after it.
+input guardrails (12) before routing; output guardrails (13) after the provider call, before
+the cache store, so an answer they reject is never stored.
 Each step records its time on ctx.timeline; the middleware logs the request and builds its
 metrics and trace once the response is sent.
 """
 
+import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -26,10 +27,12 @@ from functools import partial
 from pydantic import BaseModel
 from pydantic_core import to_json
 
+from llm_gateway.cache.entry import Entry
 from llm_gateway.errors import from_upstream
 from llm_gateway.limits import tokens
 from llm_gateway.observability.timeline import Timeline
 from llm_gateway.pipeline.admission import Admission, Ticket
+from llm_gateway.pipeline.cache import Cache, Lookup
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.pipeline.retry import with_fallback
 from llm_gateway.providers.base import UpstreamError
@@ -39,21 +42,37 @@ from llm_gateway.schemas.chat import (
     ChatCompletion,
     ChatCompletionChunk,
     ChatCompletionRequest,
+    Choice,
+    ChunkChoice,
     Delta,
+    ResponseMessage,
+    Usage,
 )
 
 DONE = b"data: [DONE]\n\n"
 
 
 async def complete(
-    ctx: RequestContext, req: ChatCompletionRequest, router: Router, admission: Admission
+    ctx: RequestContext,
+    req: ChatCompletionRequest,
+    router: Router,
+    admission: Admission,
+    cache: Cache,
 ) -> ChatCompletion:
     plan = _route(ctx, req, router)
+    lookup = await cache.lookup(ctx, req, plan.routes[0].model.id)
+    if lookup.hit is not None:
+        admission.record_cache_hit(ctx, lookup.hit)
+        return _cached_completion(ctx, lookup.hit)
     ticket = await admission.admit(ctx, plan.routes[0].model.price, tokens.output_cap(req))
     try:
-        return await with_fallback(ctx, plan.routes, partial(_complete, ctx, req))
+        reply = await with_fallback(ctx, plan.routes, partial(_complete, ctx, req))
     finally:
         ticket.settle(ctx, generated=False)
+    choice = reply.choices[0]
+    if choice.finish_reason == "stop" and choice.message.content and not choice.message.tool_calls:
+        cache.save(lookup, ctx, choice.message.content)
+    return reply
 
 
 async def _complete(
@@ -78,19 +97,27 @@ async def _complete(
 
 
 async def open_stream(
-    ctx: RequestContext, req: ChatCompletionRequest, router: Router, admission: Admission
+    ctx: RequestContext,
+    req: ChatCompletionRequest,
+    router: Router,
+    admission: Admission,
+    cache: Cache,
 ) -> AsyncGenerator[bytes]:
     """Returns once the first chunk has arrived. Starlette sends 200 and the headers before it
     reads the body, so this wait is what lets a failure up to the first chunk still be an
     ordinary HTTP error, and lets it be retried or fall back."""
     plan = _route(ctx, req, router)
+    lookup = await cache.lookup(ctx, req, plan.routes[0].model.id)
+    if lookup.hit is not None:
+        admission.record_cache_hit(ctx, lookup.hit)
+        return _replay(ctx, req, lookup.hit)
     ticket = await admission.admit(ctx, plan.routes[0].model.price, tokens.output_cap(req))
     try:
         started = await with_fallback(ctx, plan.routes, partial(_first_chunk, ctx, req))
     except BaseException:
         ticket.settle(ctx, generated=False)
         raise
-    return _relay(ctx, req, started, ticket)
+    return _relay(ctx, req, started, ticket, _Store(cache, lookup))
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +129,14 @@ class _Started:
     chunks: AsyncGenerator[ChatCompletionChunk]
     first: ChatCompletionChunk
     start: int  # when the attempt started
+
+
+@dataclass(frozen=True, slots=True)
+class _Store:
+    """Where a stream's answer goes once it is complete."""
+
+    cache: Cache
+    lookup: Lookup
 
 
 async def _first_chunk(
@@ -124,7 +159,11 @@ async def _first_chunk(
 
 
 async def _relay(
-    ctx: RequestContext, req: ChatCompletionRequest, started: _Started, ticket: Ticket
+    ctx: RequestContext,
+    req: ChatCompletionRequest,
+    started: _Started,
+    ticket: Ticket,
+    store: _Store,
 ) -> AsyncGenerator[bytes]:
     """SSE events for the client. [DONE] goes out only after a complete answer. A failure
     after the first byte can't change the 200, so it goes out as an error event in our
@@ -153,6 +192,8 @@ async def _relay(
             circuit.release(started.permit)
         ctx.end_call(started.start)
         ticket.settle(ctx, generated=True)
+        if ctx.outcome == "ok" and ctx.finish_reason == "stop":
+            store.cache.save(store.lookup, ctx, "".join(ctx.output_text))
     yield last
 
 
@@ -167,6 +208,8 @@ def _event(ctx: RequestContext, chunk: ChatCompletionChunk, send_usage: bool) ->
         return _sse(chunk) if send_usage and chunk.usage is not None else None
     choice = chunk.choices[0]
     ctx.output_chars += _chars(choice.delta)
+    if choice.delta.content:
+        ctx.output_text.append(choice.delta.content)
     if choice.finish_reason is not None:
         ctx.finish_reason = choice.finish_reason
     return _sse(chunk)
@@ -178,6 +221,52 @@ def _chars(delta: Delta) -> int:
         if call.function is not None:
             chars += len(call.function.name or "") + len(call.function.arguments or "")
     return chars
+
+
+def _cached_completion(ctx: RequestContext, entry: Entry) -> ChatCompletion:
+    """The stored answer, as this request's response. Usage is the original call's, as a
+    replayed response; what the gateway charged (nothing) is in its own accounting."""
+    return ChatCompletion(
+        id=ctx.completion_id,
+        created=int(time.time()),
+        model=entry.model,
+        choices=[Choice(message=ResponseMessage(content=entry.content), finish_reason="stop")],
+        usage=_usage(entry),
+    )
+
+
+async def _replay(
+    ctx: RequestContext, req: ChatCompletionRequest, entry: Entry
+) -> AsyncGenerator[bytes]:
+    """The stored answer as a stream: all of it in the first chunk, as nothing is gained by
+    holding any back."""
+    created = int(time.time())
+
+    def chunk(choices: list[ChunkChoice], usage: Usage | None = None) -> bytes:
+        return _sse(
+            ChatCompletionChunk(
+                id=ctx.completion_id,
+                created=created,
+                model=entry.model,
+                choices=choices,
+                usage=usage,
+            )
+        )
+
+    yield chunk([ChunkChoice(delta=Delta(role="assistant", content=entry.content))])
+    yield chunk([ChunkChoice(delta=Delta(), finish_reason="stop")])
+    if req.stream_options is not None and req.stream_options.include_usage:
+        yield chunk([], _usage(entry))
+    yield DONE
+
+
+def _usage(entry: Entry) -> Usage:
+    total = entry.prompt_tokens + entry.completion_tokens
+    return Usage(
+        prompt_tokens=entry.prompt_tokens,
+        completion_tokens=entry.completion_tokens,
+        total_tokens=total,
+    )
 
 
 def _sse(body: BaseModel) -> bytes:

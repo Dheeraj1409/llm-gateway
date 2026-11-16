@@ -96,11 +96,32 @@ TTFT = Histogram(
 )
 OVERHEAD = Histogram(
     "gateway_overhead_seconds",
-    "Added latency: request time minus the time spent waiting on the provider.",
-    ["endpoint", "stream"],
+    "Added latency: request time minus the time spent waiting on the provider. cache: hit, "
+    "miss (looked up, then called a model; the 30 ms target is for these), or none.",
+    ["endpoint", "stream", "cache"],
     # Dense around the 30 ms p95 target, with a bucket edge exactly on it: the share of
     # requests within target is then exact (le="0.03"), not interpolated.
     buckets=(0.001, 0.0025, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.1, 0.25),
+)
+
+CACHE = Counter(
+    "gateway_cache_requests",
+    "Chat requests by what the cache did: exact_hit, semantic_hit, miss, unavailable, or why "
+    "it wasn't looked up (refresh, bypass, off, tools, temperature).",
+    ["app", "feature", "result"],
+)
+CACHE_SAVED = Counter(
+    "gateway_cache_saved_usd",
+    "What the requests answered from the cache would have cost: their original calls' cost.",
+    ["app", "feature", "provider", "model"],
+)
+# The nearest stored question's similarity on every vector search, by whether it was served:
+# what a feature's threshold would gain or risk if moved.
+CACHE_SIMILARITY = Histogram(
+    "gateway_cache_similarity",
+    "Semantic cache: cosine similarity of the served entry, or of the nearest one on a miss.",
+    ["app", "feature", "result"],
+    buckets=(0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.92, 0.94, 0.95, 0.96, 0.97, 0.98, 0.99, 1.0),
 )
 
 _features: dict[str, set[str]] = {}
@@ -114,6 +135,8 @@ def record(x: "Exchange") -> None:
         RATE_LIMIT.labels(x.ctx.app_id, x.ctx.rate_limit).inc()
     if x.ctx is not None and x.ctx.budget is not None:
         BUDGET.labels(x.ctx.app_id, x.ctx.budget).inc()
+    if x.ctx is not None and x.ctx.cache is not None:
+        _record_cache(x)
 
     ctx = x.routed
     if ctx is None:
@@ -134,10 +157,30 @@ def record(x: "Exchange") -> None:
     if ctx.outcome != "ok":
         return
     stream = "true" if ctx.stream else "false"
+    looked_up = ctx.cache in ("miss", "unavailable")
     DURATION.labels(ctx.endpoint, provider, model, stream).observe(t.duration_ns() / 1e9)
-    OVERHEAD.labels(ctx.endpoint, stream).observe(t.overhead_ns() / 1e9)
+    OVERHEAD.labels(ctx.endpoint, stream, "miss" if looked_up else "none").observe(
+        t.overhead_ns() / 1e9
+    )
     if ctx.stream and (ttft := t.ttft_ns()) is not None:
         TTFT.labels(provider, model).observe(ttft / 1e9)
+
+
+def _record_cache(x: "Exchange") -> None:
+    ctx = x.ctx
+    assert ctx is not None and ctx.cache is not None
+    feature = feature_label(ctx.app_id, ctx.feature)
+    CACHE.labels(ctx.app_id, feature, ctx.cache).inc()
+    hit = ctx.cache_hit
+    if ctx.cache_similarity is not None:
+        result = "hit" if ctx.cache == "semantic_hit" else "miss"
+        CACHE_SIMILARITY.labels(ctx.app_id, feature, result).observe(ctx.cache_similarity)
+    if hit is None:
+        return
+    CACHE_SAVED.labels(ctx.app_id, feature, hit.provider, hit.model).inc(hit.cost / NANO_PER_USD)
+    if x.status == 200:
+        stream = "true" if ctx.stream else "false"
+        OVERHEAD.labels(ctx.endpoint, stream, "hit").observe(x.timeline.overhead_ns() / 1e9)
 
 
 def feature_label(app: str, feature: str) -> str:

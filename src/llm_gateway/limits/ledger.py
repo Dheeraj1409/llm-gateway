@@ -1,4 +1,5 @@
-"""The record of spend: usage_daily in Postgres, one row per app, day, feature and model.
+"""The record of spend: usage_daily in Postgres, one row per app, day, feature and model. It also
+counts the requests the cache answered, and what they would have cost.
 
 The budget counters live in Redis, which can lose them (limits/budget.py); they are rebuilt
 from this table, and cost reports read it. Each process adds its requests up in memory and
@@ -35,7 +36,14 @@ WRITE_TIMEOUT_S = 5.0
 
 UsageKey = tuple[date, str, str, str, str]  # day, app_id, feature, provider, model
 _KEY_COLUMNS: tuple[str, ...] = ("day", "app_id", "feature", "provider", "model")
-_SUM_COLUMNS: tuple[str, ...] = ("requests", "prompt_tokens", "completion_tokens", "cost_nano_usd")
+_SUM_COLUMNS: tuple[str, ...] = (
+    "requests",
+    "prompt_tokens",
+    "completion_tokens",
+    "cost_nano_usd",
+    "cache_hits",
+    "saved_nano_usd",
+)
 
 _insert = insert(usage_daily)
 _UPSERT = _insert.on_conflict_do_update(
@@ -56,11 +64,16 @@ class UsageLedger:
     def record(
         self, key: UsageKey, prompt_tokens: int, completion_tokens: int, cost_nano_usd: int
     ) -> None:
-        """Adds one request. No I/O: it is written with the next flush."""
-        _add(self._pending, key, (1, prompt_tokens, completion_tokens, cost_nano_usd))
+        """Adds one request that reached a model. No I/O: it is written with the next flush."""
+        _add(self._pending, key, (1, prompt_tokens, completion_tokens, cost_nano_usd, 0, 0))
+
+    def record_hit(self, key: UsageKey, *, saved_nano_usd: int) -> None:
+        """Adds one request answered from the cache: it cost nothing, and saved this much."""
+        _add(self._pending, key, (0, 0, 0, 0, 1, saved_nano_usd))
 
     def unwritten(self) -> dict[UsageKey, tuple[int, ...]]:
-        """The totals waiting for the next flush: requests, prompt and completion tokens, cost."""
+        """The totals waiting for the next flush: requests, prompt and completion tokens, cost,
+        cache hits, saved."""
         return {key: tuple(sums) for key, sums in self._pending.items()}
 
     def start(self) -> None:

@@ -37,6 +37,7 @@ from tests.fakes import (
     fake_router,
     gateway_app,
     key_store,
+    unreachable_cache,
     unreachable_limiter,
 )
 
@@ -290,7 +291,9 @@ async def test_a_stream_is_charged_its_usage_or_an_estimate(
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "test-app", "u1", "default")
     ctx.limits = RateLimits(tpm=60)
     router = fake_router(FakeProvider())
-    events = await chat.open_stream(ctx, chat_request(stream=True), router, admission(limiter))
+    events = await chat.open_stream(
+        ctx, chat_request(stream=True), router, admission(limiter), unreachable_cache()
+    )
     for _ in range(read):
         await anext(events)
     await events.aclose()

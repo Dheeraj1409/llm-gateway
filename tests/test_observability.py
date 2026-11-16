@@ -193,13 +193,18 @@ def test_a_chat_request_updates_the_metrics(http: TestClient) -> None:
     token_labels = {k: v for k, v in labels.items() if k != "endpoint"} | {"type": "completion"}
     calls = sample("gateway_llm_requests_total", **labels, outcome="ok")
     tokens = sample("gateway_llm_tokens_total", **token_labels)
-    overhead = sample("gateway_overhead_seconds_count", endpoint="chat", stream="false")
+    overhead = sample(
+        "gateway_overhead_seconds_count", endpoint="chat", stream="false", cache="none"
+    )
 
     http.post("/v1/chat/completions", json=CHAT)
 
     assert sample("gateway_llm_requests_total", **labels, outcome="ok") == calls + 1
     assert sample("gateway_llm_tokens_total", **token_labels) == tokens + 2
-    assert sample("gateway_overhead_seconds_count", endpoint="chat", stream="false") == overhead + 1
+    assert (
+        sample("gateway_overhead_seconds_count", endpoint="chat", stream="false", cache="none")
+        == overhead + 1
+    )
 
 
 def test_an_upstream_failure_counts_by_kind_and_stays_out_of_latency(
@@ -208,12 +213,17 @@ def test_an_upstream_failure_counts_by_kind_and_stays_out_of_latency(
     labels = LLM_LABELS | {"model": "llama3.2"}
     fake.error = UpstreamError("ollama", "connection", "refused")
     errors = sample("gateway_llm_requests_total", **labels, outcome="connection")
-    overhead = sample("gateway_overhead_seconds_count", endpoint="chat", stream="false")
+    overhead = sample(
+        "gateway_overhead_seconds_count", endpoint="chat", stream="false", cache="none"
+    )
 
     http.post("/v1/chat/completions", json=CHAT)
 
     assert sample("gateway_llm_requests_total", **labels, outcome="connection") == errors + 1
-    assert sample("gateway_overhead_seconds_count", endpoint="chat", stream="false") == overhead
+    assert (
+        sample("gateway_overhead_seconds_count", endpoint="chat", stream="false", cache="none")
+        == overhead
+    )
 
 
 def test_a_blocked_request_counts_by_reason(http: TestClient) -> None:

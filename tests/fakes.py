@@ -1,5 +1,6 @@
 """Test doubles, no network: httpx2.MockTransport answers adapters; FakeProvider is one."""
 
+import hashlib
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC
@@ -9,12 +10,16 @@ from uuid import UUID
 
 import anyio
 import httpx2
+import numpy as np
 from fastapi import FastAPI
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from llm_gateway.auth import keys
 from llm_gateway.auth.keys import AppKey
 from llm_gateway.auth.store import KeyStore
+from llm_gateway.cache.embedder import Embedder
+from llm_gateway.cache.entry import Entry
+from llm_gateway.cache.store import CacheStore, CacheUnavailable, Neighbor
 from llm_gateway.config import get_settings
 from llm_gateway.db import make_engine
 from llm_gateway.limits import ledger
@@ -23,6 +28,7 @@ from llm_gateway.limits.ledger import UsageLedger
 from llm_gateway.limits.rate import RateLimiter
 from llm_gateway.main import create_app, make_redis
 from llm_gateway.pipeline.admission import Admission
+from llm_gateway.pipeline.cache import Cache
 from llm_gateway.providers.base import UpstreamError
 from llm_gateway.providers.registry import Providers
 from llm_gateway.routing.catalog import Catalog, build_catalog
@@ -98,6 +104,7 @@ class FakeProvider:
         self.failures: dict[str, list[UpstreamError | None]] = {}
         self.models: list[str] = []
         self.stream_closed = False
+        self.finish_reason: FinishReason = "stop"
 
     async def aclose(self) -> None:
         pass
@@ -116,7 +123,7 @@ class FakeProvider:
             id="upstream-id",
             created=0,
             model=model,
-            choices=[Choice(message=message, finish_reason="stop")],
+            choices=[Choice(message=message, finish_reason=self.finish_reason)],
             usage=USAGE,
         )
 
@@ -125,7 +132,7 @@ class FakeProvider:
     ) -> AsyncGenerator[ChatCompletionChunk]:
         self._called(model)
         try:
-            for i, chunk in enumerate(stream_chunks(model)):
+            for i, chunk in enumerate(stream_chunks(model, self.finish_reason)):
                 if self.error is not None and i == self.fail_at:
                     raise self.error
                 if i == self.hang_at:
@@ -148,7 +155,7 @@ class FakeProvider:
 USAGE = Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7)
 
 
-def stream_chunks(model: str) -> list[ChatCompletionChunk]:
+def stream_chunks(model: str, finish_reason: FinishReason = "stop") -> list[ChatCompletionChunk]:
     def chunk(delta: Delta, finish: FinishReason | None = None) -> ChatCompletionChunk:
         choice = ChunkChoice(delta=delta, finish_reason=finish)
         return ChatCompletionChunk(id="upstream-id", created=0, model=model, choices=[choice])
@@ -156,7 +163,7 @@ def stream_chunks(model: str) -> list[ChatCompletionChunk]:
     return [
         chunk(Delta(role="assistant", content="Hello")),
         chunk(Delta(content=" there")),
-        chunk(Delta(), "stop"),
+        chunk(Delta(), finish_reason),
         ChatCompletionChunk(id="upstream-id", created=0, model=model, choices=[], usage=USAGE),
     ]
 
@@ -195,14 +202,16 @@ def gateway_app(
     catalog: Catalog | None = None,
     budgets: BudgetGuard | None = None,
     usage: UsageLedger | None = None,
+    cache: Cache | None = None,
 ) -> FastAPI:
     """The real app with `provider` as its only provider and TEST_KEY as its only key, which
-    has no rate limits or budgets. By default Redis and Postgres are unreachable (the ledger
-    is never flushed). The lifespan doesn't run."""
+    has no rate limits, budgets or cache rules. By default Redis and Postgres are unreachable
+    (the ledger is never flushed). The lifespan doesn't run."""
     app = create_app()
     app.state.router = fake_router(provider, catalog)
     app.state.keys = keys or key_store()
     app.state.admission = admission(limiter, budgets, usage)
+    app.state.cache = cache or unreachable_cache()
     return app
 
 
@@ -245,6 +254,13 @@ def unreachable_budgets() -> BudgetGuard:
     return BudgetGuard(make_redis(settings), seed, timeout_s=settings.redis_timeout_s)
 
 
+def unreachable_cache() -> Cache:
+    """A cache on the conftest Redis URL, where nothing listens, and no embedder. Requests that
+    don't ask for a reproducible answer never reach it."""
+    settings = get_settings()
+    return Cache(CacheStore(make_redis(settings), timeout_s=settings.redis_timeout_s), None)
+
+
 class BrokenScripts:
     """Stands in for a Redis whose every call fails, or hangs."""
 
@@ -260,3 +276,83 @@ class BrokenScripts:
             raise RedisConnectionError("down")
 
         return call
+
+
+class MemoryStore(CacheStore):
+    """The cache store in a dict: exact keys, and a brute-force cosine search. Set `error` to
+    make every call fail as if Redis were down."""
+
+    def __init__(self, embedder: str | None = "fake") -> None:
+        settings = get_settings()
+        super().__init__(make_redis(settings), timeout_s=1, embedder=embedder, dim=FAKE_DIM)
+        self.entries: dict[str, tuple[Entry, int, dict[str, Any]]] = {}  # key: entry, ttl, rest
+        self.error: CacheUnavailable | None = None
+
+    async def get(self, key: str) -> Entry | None:
+        self._fail()
+        stored = self.entries.get(key)
+        return None if stored is None else stored[0]
+
+    async def search(self, context: str, vector: bytes, k: int) -> list[Neighbor]:
+        self._fail()
+        query = np.frombuffer(vector, dtype=np.float32)
+        found: list[Neighbor] = []
+        for entry, _, fields in self.entries.values():
+            if fields.get("context") == context and fields.get("vector") is not None:
+                similarity = float(query @ np.frombuffer(fields["vector"], dtype=np.float32))
+                found.append(Neighbor(similarity, fields["text"], entry))
+        return sorted(found, key=lambda n: -n.similarity)[:k]
+
+    async def put(
+        self,
+        key: str,
+        entry: Entry,
+        ttl_s: int,
+        *,
+        context: str | None = None,
+        vector: bytes | None = None,
+        text: str | None = None,
+    ) -> None:
+        self._fail()
+        self.entries[key] = (entry, ttl_s, {"context": context, "vector": vector, "text": text})
+
+    def _fail(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+
+FAKE_DIM = 8
+
+
+class FakeEmbedder(Embedder):
+    """Texts in `vectors` get that direction; any other text a random one of its own (random
+    directions in 8 dimensions are far apart). Texts over 200 characters are too long. Set
+    `busy` to shed every call, or `error` to fail it."""
+
+    def __init__(self, vectors: Mapping[str, tuple[float, ...]] | None = None) -> None:
+        self.name = "fake"
+        self.dim = FAKE_DIM
+        self.vectors = dict(vectors or {})
+        self.texts: list[str] = []  # embedded, in order
+        self.busy = False
+        self.error: Exception | None = None
+
+    def tokens(self, text: str) -> list[int] | None:
+        return None if len(text) > 200 else [ord(c) for c in text]  # reversible, for embed
+
+    async def embed(self, ids: list[int]) -> bytes | None:
+        if self.busy:
+            return None
+        if self.error is not None:
+            raise self.error
+        text = "".join(map(chr, ids))
+        self.texts.append(text)
+        if text in self.vectors:
+            vector = np.array(self.vectors[text] + (0.0,) * FAKE_DIM, dtype=np.float32)[:FAKE_DIM]
+        else:
+            seed = int.from_bytes(hashlib.blake2b(text.encode(), digest_size=8).digest())
+            vector = np.random.default_rng(seed).standard_normal(FAKE_DIM).astype(np.float32)
+        return (vector / np.linalg.norm(vector)).astype(np.float32).tobytes()
+
+    def close(self) -> None:
+        pass

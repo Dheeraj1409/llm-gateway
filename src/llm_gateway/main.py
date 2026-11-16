@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import partial
@@ -9,10 +10,13 @@ from redis.asyncio import BlockingConnectionPool, Redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import RedisError
 
 from llm_gateway.api import health, v1
 from llm_gateway.auth.queries import find_active_key
 from llm_gateway.auth.store import KeyStore
+from llm_gateway.cache.embedder import Embedder, load_embedder
+from llm_gateway.cache.store import CacheStore
 from llm_gateway.config import Settings, get_settings
 from llm_gateway.db import make_engine
 from llm_gateway.errors import install_error_handlers
@@ -25,6 +29,7 @@ from llm_gateway.observability.logging import setup_logging
 from llm_gateway.observability.middleware import ObservabilityMiddleware
 from llm_gateway.observability.tracing import setup_tracing
 from llm_gateway.pipeline.admission import Admission
+from llm_gateway.pipeline.cache import Cache
 from llm_gateway.providers.registry import build_providers
 from llm_gateway.routing.catalog import build_catalog
 from llm_gateway.routing.circuit import Circuits
@@ -51,6 +56,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.ledger,
         ZoneInfo(settings.budget_timezone),
     )
+    embedder = load_embedder(settings.cache_embedder_dir, workers=settings.cache_embed_workers)
+    app.state.cache = Cache(await _cache_store(app.state.redis, settings, embedder), embedder)
     app.state.providers = build_providers(settings)
     app.state.circuits = Circuits(app.state.redis, timeout_s=settings.redis_timeout_s)
     app.state.router = Router(build_catalog(settings), app.state.providers, app.state.circuits)
@@ -62,7 +69,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         timeout_s=settings.auth_lookup_timeout_s,
     )
     log.info(
-        "startup", providers=sorted(app.state.providers.chat), tracing=tracer_provider is not None
+        "startup",
+        providers=sorted(app.state.providers.chat),
+        tracing=tracer_provider is not None,
+        cache_embedder=None if embedder is None else embedder.name,
     )
     try:
         yield
@@ -72,11 +82,31 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await app.state.keys.drain()
         await app.state.admission.drain()
         await app.state.ledger.aclose()  # after the settlements, which record into it
+        await app.state.cache.drain()
+        if embedder is not None:
+            embedder.close()
         await app.state.redis.aclose()
         await app.state.db.dispose()
         if tracer_provider is not None:
             tracer_provider.shutdown()  # sends the spans still queued
         log.info("shutdown")
+
+
+async def _cache_store(redis: Redis, settings: Settings, embedder: Embedder | None) -> CacheStore:
+    """Without an embedder, or if Redis can't hold the vector index, the store matches exactly.
+    An index Redis refused now is retried when a search finds it missing."""
+    if embedder is None:
+        return CacheStore(redis, timeout_s=settings.redis_timeout_s)
+    store = CacheStore(
+        redis, timeout_s=settings.redis_timeout_s, embedder=embedder.name, dim=embedder.dim
+    )
+    try:
+        async with asyncio.timeout(settings.redis_timeout_s):
+            await store.ensure_index()
+    except (RedisError, OSError, TimeoutError) as e:
+        # e.g. "Cannot create index on db != 0": RediSearch indexes database 0 only
+        log.warning("cache.index_failed", error=f"{type(e).__name__}: {e}")
+    return store
 
 
 def make_redis(settings: Settings) -> Redis:

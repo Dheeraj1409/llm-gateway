@@ -1,5 +1,10 @@
-"""The OpenAI-compatible routes. FastAPI validates the body; the pipeline does the rest."""
+"""The OpenAI-compatible routes. FastAPI validates the body; the pipeline does the rest.
 
+Chat responses say what the cache did in `x-gateway-cache` (cache/policy.py Result: exact_hit,
+miss, temperature, ...), and a cached answer's age in seconds in `Age`, as HTTP caches do.
+"""
+
+import time
 from collections.abc import AsyncGenerator
 from typing import Literal
 
@@ -28,8 +33,10 @@ async def chat_completions(
     ctx = _context(request, caller, "chat", body.model, body.gateway, stream=body.stream)
     state = request.app.state
     if body.stream:
-        return EventStreamResponse(await chat.open_stream(ctx, body, state.router, state.admission))
-    return _json(await chat.complete(ctx, body, state.router, state.admission))
+        events = await chat.open_stream(ctx, body, state.router, state.admission, state.cache)
+        return EventStreamResponse(events, _cache_headers(ctx))
+    reply = await chat.complete(ctx, body, state.router, state.admission, state.cache)
+    return _json(reply, _cache_headers(ctx))
 
 
 @router.post("/embeddings", response_model=EmbeddingResponse)
@@ -46,8 +53,8 @@ class EventStreamResponse(StreamingResponse):
 
     media_type = "text/event-stream"
 
-    def __init__(self, events: AsyncGenerator[bytes]) -> None:
-        super().__init__(events, headers={"cache-control": "no-cache"})
+    def __init__(self, events: AsyncGenerator[bytes], headers: dict[str, str]) -> None:
+        super().__init__(events, headers={"cache-control": "no-cache"} | headers)
         self._events = events
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -78,11 +85,23 @@ def _context(
         limits=caller.limits,
         budgets=caller.budgets,
         rule=caller.routing.get(gateway.feature),
+        cache_option=gateway.cache,
     )
+    if (policy := caller.caching.get(gateway.feature)) is not None:
+        ctx.cache_policy = policy
     request.state.ctx = ctx  # read back by the middleware when the request ends
     return ctx
 
 
-def _json(body: BaseModel) -> Response:
+def _cache_headers(ctx: RequestContext) -> dict[str, str]:
+    if ctx.cache is None:
+        return {}
+    headers = {"x-gateway-cache": ctx.cache}
+    if ctx.cache_hit is not None:
+        headers["age"] = str(max(0, int(time.time()) - ctx.cache_hit.created))
+    return headers
+
+
+def _json(body: BaseModel, headers: dict[str, str] | None = None) -> Response:
     """Bypasses FastAPI's response handling, which would validate the reply a second time."""
-    return Response(to_json(body), media_type="application/json")
+    return Response(to_json(body), media_type="application/json", headers=headers)
