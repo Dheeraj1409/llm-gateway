@@ -14,3 +14,5 @@ wheels/
 notes/
 models/
 loadtest/key.txt
+loadtest/keys.txt
+loadtest/out/

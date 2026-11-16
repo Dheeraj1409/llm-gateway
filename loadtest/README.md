@@ -10,7 +10,12 @@ tokens with a set latency.
 | `stub.py` | Fake OpenAI-compatible provider: first token after `--ttft-ms`, then one every `--token-ms`; optional injected 500s and mid-stream cuts |
 | `app.py` | The gateway with its catalog on stub-a (:9001) and stub-b (:9002); every tier has one model on each |
 | `load.py` | Open-loop generator: sends on schedule whatever the responses do, and times from the scheduled send (no coordinated omission). Raw sockets, one write per request (httpx2 stalls ~40 ms per POST) |
-| `summary.py` | Server-side numbers from the gateway's JSON log: `overhead_ms` on misses, upstream time, retries, failures |
+| `summary.py` | Server-side numbers from the gateway's JSON log: `overhead_ms` on misses, upstream time, retries, failures, hit rate per feature, cost saved |
+| `traffic.py` | Builds the replay traffic for the four apps (stand-in until they exist; assumptions in its `FEATURES` table) |
+| `sweep.py` | Offline: precision and recall of semantic matching per similarity threshold, on labelled question pairs |
+| `cache_check.py` | Was each cache hit's answer right for its request? Labels every hit and writes 100 random ones to a sheet for the human check |
+| `pii_eval.py` | PII masking on an independent labelled set (ai4privacy) |
+| `demo.sh` | The 2-minute demo: a provider dies under live traffic |
 
 ## Run (from `llm_gateway/`, services up)
 
@@ -29,7 +34,26 @@ tokens with a set latency.
     .venv/bin/python loadtest/summary.py gw.log
 
 Warm up with a short run first, then empty `gw.log` (opened with `>>`, so `: > gw.log` is safe).
-Restart stub-a after a fault test.
+Restart stub-a after a fault test. Don't edit files during a run: an editor's type checker
+re-checking them took enough CPU to push the added latency p95 from 27 ms to 290 ms.
+
+Replay, cache correctness and PII (the data are fetched from Hugging Face on first use and not
+kept in the repo):
+
+    for app in regulatory-rag careerpilot blog-writer voice-agent; do
+        .venv/bin/gateway-admin create-app $app
+        echo "$app $(.venv/bin/gateway-admin create-key $app --name replay | grep -o 'gwk_\S*')" >> loadtest/keys.txt
+    done
+    .venv/bin/gateway-admin cache regulatory-rag answer --mode semantic --scope app --similarity 0.96
+    .venv/bin/python loadtest/traffic.py --qqp qqp.jsonl --out traffic.jsonl
+    .venv/bin/python loadtest/sweep.py qqp.jsonl
+    .venv/bin/python loadtest/load.py --port 8100 --traffic traffic.jsonl --speed 10 \
+        --key-file loadtest/keys.txt --out replay.jsonl
+    .venv/bin/python loadtest/summary.py gw.log
+    (cd loadtest && ../.venv/bin/python cache_check.py ../traffic.jsonl ../replay.jsonl --sheet ../hits.csv)
+    .venv/bin/python loadtest/pii_eval.py --data pii.jsonl
+
+Purge the four apps' caches (`gateway-admin purge-cache <app>`) before each replay.
 
 ## Results (2026-11-16)
 
@@ -85,3 +109,46 @@ fall back once it has sent tokens: the client already has part of one model's an
 gateway would have on a server. The stub returns fixed tokens, so guardrail scans see short,
 clean text. Traffic is synthetic: cache hit rate and cost saved need the replayed traffic
 dataset (next part), so this run measures misses only.
+
+**Replay: 11,758 requests of four apps' traffic at 10× speed (~196 req/s, 4 workers).**
+
+The apps don't exist yet, so `traffic.py` stands in for their recorded traffic. Only
+regulatory-rag's questions repeat across users. They're real questions from Quora Question
+Pairs (QQP), whose pairs people labelled duplicate or not. Which question gets asked follows a
+Zipf law (alpha 0.8, the low end of what search query logs show). The other features are new
+every time, except careerpilot users re-running a match (15%). Tiers per feature: rag answer
+and blog outline on standard, match and voice on lite, cover letter and draft on pro.
+
+| | Result | Target |
+|---|---|---|
+| Cache hit rate | **19.6%**: regulatory-rag answer 51%, careerpilot match 10.2%, the rest 0 (too random to cache: temperature > 0.5) | ≥ 20% |
+| Cost vs every request on the best model | **52.9% lower**; routing alone 49.5% | ≥ 40% lower |
+| Added latency on misses p50 / p95 / p99 | 1.8 / **26.6** / 66 ms (non-stream p95 11.3, stream p95 31.1: rag answers also embed the question for the semantic lookup) | p95 < 30 ms |
+| Cache correctness | **99.74%** of the hits QQP labels (99.48% if every unlabelled one is wrong): 2,264 same text, 32 true paraphrases, 6 QQP calls different, 6 unlabelled. Human check of 100 random hits: pending (`hits.csv`) | ≥ 98% |
+
+Both the hit rate and the cost saved follow from the stand-in's assumptions: how often
+questions repeat, and which tier each feature uses. The real numbers come from the apps'
+recorded traffic. The cost saving is mostly routing. Whether the cheaper tiers are good
+enough is the "quality kept" check, which needs each app's own evals.
+
+**Semantic matching on look-alike questions (sweep.py, 1,996 QQP pairs the replay doesn't use):**
+
+| Threshold | 0.80 | 0.85 | 0.90 | 0.94 | 0.96 | 0.98 |
+|---|---|---|---|---|---|---|
+| Precision (match was a true duplicate) | 0.68 | 0.73 | 0.77 | 0.83 | 0.86 | 0.88 |
+| Recall (duplicates matched) | 0.70 | 0.54 | 0.37 | 0.22 | 0.13 | 0.05 |
+
+No threshold reaches 98%. The replay's cache is correct only because 98% of its hits are the
+same text. Its 45 paraphrase hits were right 32 times out of 38 labelled, about 84%, which
+matches the sweep. Some of QQP's "different" pairs read like the same question ("Is there an
+app that lets you view private Instagram profiles?" asked two ways), so its labels are noisy.
+The human check settles the sampled hits. Semantic matching adds 0.4% of traffic as hits and
+carries all of the risk. Keep it off where a wrong answer costs more than a model call.
+
+**PII masking on an independent set (pii_eval.py: 200 ai4privacy messages with emails or
+phone numbers, 11 regions):** 67% of messages fully masked. Emails 97.3%: the misses have
+non-ASCII letters before the @. Phones 48.8%. The misses are numbers written with the `00`
+international prefix, with a leading trunk `0`, or in groupings that fit no real numbering plan
+(this dataset's numbers are generated). The detector is built for Indian numbers and for any
+number written with a +. The 100% from Topic 12 came from a set written in the same formats,
+so this is the real figure. Target ≥ 99%: not met.

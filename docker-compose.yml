@@ -68,6 +68,35 @@ services:
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./deploy/grafana/dashboards:/etc/grafana/dashboards:ro
 
+  # Two gateway copies behind HAProxy: `docker compose --profile replicas up -d --build`, then
+  # call http://127.0.0.1:8080. Host network like monitoring: the copies listen on :8011 and
+  # :8012 and reach Postgres, Redis and Ollama on the host. Settings from .env.
+  gateway-1: &gateway
+    build: .
+    profiles: [replicas]
+    network_mode: host
+    env_file: .env
+    command: [uvicorn, llm_gateway.main:app, --host, 127.0.0.1, --port, "8011", --no-access-log]
+    volumes:
+      - ./models:/app/models:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
+  gateway-2:
+    <<: *gateway
+    command: [uvicorn, llm_gateway.main:app, --host, 127.0.0.1, --port, "8012", --no-access-log]
+
+  lb:
+    image: haproxy:3.0-alpine
+    profiles: [replicas]
+    network_mode: host
+    volumes:
+      - ./deploy/haproxy:/usr/local/etc/haproxy:ro
+    depends_on: [gateway-1, gateway-2]
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   redis_data:

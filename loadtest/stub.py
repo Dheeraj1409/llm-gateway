@@ -6,11 +6,14 @@
 Answers POST /v1/chat/completions, streamed or not, after a set delay: the first token after
 --ttft-ms, then one token every --token-ms. --error-rate answers that share of calls with a 500;
 --drop-rate cuts that share of streams after their first token. Kill the process to take the
-provider down. Plain asyncio, so it costs little CPU next to the gateway on one machine.
+provider down. The first token names the question asked ([q:<hash>], see tag), and usage bills
+max_tokens of answer, so cost follows the request while the load stays --tokens chunks.
+Plain asyncio, so it costs little CPU next to the gateway on one machine.
 """
 
 import argparse
 import asyncio
+import hashlib
 import json
 import random
 import time
@@ -34,6 +37,17 @@ def sse(data: object) -> bytes:
     return b"%x\r\n%s\r\n" % (len(event), event)  # one HTTP chunk per event
 
 
+def tag(req: dict) -> str:
+    """Names the question the answer was written for, so a cache hit shows which answer it got."""
+    content = (req.get("messages") or [{}])[-1].get("content")
+    return f"[q:{hashlib.sha1(str(content).encode()).hexdigest()[:10]}] "
+
+
+def billed(req: dict, args: argparse.Namespace) -> int:
+    """Answer length in tokens: max_tokens when sent. The stub still sends --tokens chunks."""
+    return req.get("max_tokens") or args.tokens
+
+
 def usage(prompt: str, tokens: int) -> dict[str, int]:
     prompt_tokens = len(prompt) // 4 + 1
     return {
@@ -43,9 +57,8 @@ def usage(prompt: str, tokens: int) -> dict[str, int]:
     }
 
 
-async def stream(
-    w: asyncio.StreamWriter, model: str, prompt: str, args: argparse.Namespace
-) -> bool:
+async def stream(w: asyncio.StreamWriter, req: dict, args: argparse.Namespace) -> bool:
+    model, prompt = req.get("model", "stub"), json.dumps(req.get("messages", []))
     w.write(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
     )
@@ -54,7 +67,7 @@ async def stream(
     for i in range(args.tokens):
         if i:
             await asyncio.sleep(args.token_ms / 1000)
-        w.write(chunk(model, {"content": TOKEN}))
+        w.write(chunk(model, {"content": TOKEN if i else tag(req)}))
         if i == 0 and random.random() < args.drop_rate:
             return False  # cut mid-stream: the caller closes the connection
     w.write(chunk(model, {}, "stop"))
@@ -66,7 +79,7 @@ async def stream(
                 "created": int(time.time()),
                 "model": model,
                 "choices": [],
-                "usage": usage(prompt, args.tokens),
+                "usage": usage(prompt, billed(req, args)),
             }
         )
     )
@@ -75,9 +88,8 @@ async def stream(
     return True
 
 
-async def complete(
-    w: asyncio.StreamWriter, model: str, prompt: str, args: argparse.Namespace
-) -> None:
+async def complete(w: asyncio.StreamWriter, req: dict, args: argparse.Namespace) -> None:
+    model, prompt = req.get("model", "stub"), json.dumps(req.get("messages", []))
     await asyncio.sleep((args.ttft_ms + args.token_ms * (args.tokens - 1)) / 1000)
     body = json.dumps(
         {
@@ -89,10 +101,13 @@ async def complete(
                 {
                     "index": 0,
                     "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": TOKEN * args.tokens},
+                    "message": {
+                        "role": "assistant",
+                        "content": tag(req) + TOKEN * (args.tokens - 1),
+                    },
                 }
             ],
-            "usage": usage(prompt, args.tokens),
+            "usage": usage(prompt, billed(req, args)),
         }
     ).encode()
     w.write(
@@ -124,13 +139,11 @@ async def handle(
             elif random.random() < args.error_rate:
                 error(w, b"500 Internal Server Error", "injected fault")
             else:
-                model = req.get("model", "stub")
-                prompt = json.dumps(req.get("messages", []))
                 if req.get("stream"):
-                    if not await stream(w, model, prompt, args):
+                    if not await stream(w, req, args):
                         break
                 else:
-                    await complete(w, model, prompt, args)
+                    await complete(w, req, args)
             await w.drain()
     except (asyncio.IncompleteReadError, ConnectionError):
         pass

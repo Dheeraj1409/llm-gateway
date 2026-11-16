@@ -3,11 +3,13 @@ counts from the scheduled time, so a slow server can't hide its queue (no coordi
 
     python loadtest/load.py --port 8000 --key-file loadtest/key.txt --rate 200 --seconds 60 \
         [--stream 0.5] [--model standard] [--kill PID --kill-at 20] [--out results.jsonl]
-    python loadtest/load.py --port 8000 --traffic traffic.jsonl --speed 10    # replay
+    python loadtest/load.py --port 8000 --traffic traffic.jsonl --speed 10 \
+        --key-file loadtest/keys.txt                                        # replay
 
 Synthetic requests ask a new question each time (all cache misses) at temperature 0, so the
-exact cache looks up and stores on every one. A traffic file holds one {"t": seconds, "body":
-{...}} per line. Raw sockets and one write per request: httpx2 clients stall ~40 ms per POST
+exact cache looks up and stores on every one. A traffic file (traffic.py) holds one {"t":
+seconds, "app": ..., "body": {...}} per line; the key file then has an "<app> <key>" line per
+app. Raw sockets and one write per request: httpx2 clients stall ~40 ms per POST
 (notes/tcp-stall.md), which would cap the generator, not the gateway.
 """
 
@@ -23,6 +25,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 
 MODEL_RE = re.compile(rb'"model": ?"([^"]+)"')
+TAG_RE = re.compile(rb"\[q:([0-9a-f]{10})\]")  # the stub names the question it answered
 
 
 @dataclass(slots=True)
@@ -35,14 +38,17 @@ class Result:
     stream: bool
     model: str
     cache: str
+    feature: str = ""
+    tag: str = ""  # the question the answer was written for (stub tag), to check cache hits
 
 
-def synthetic(args: argparse.Namespace) -> list[tuple[float, dict]]:
+def synthetic(args: argparse.Namespace) -> list[tuple[float, str, dict]]:
     run = random.randrange(10**9)
     n = int(args.rate * args.seconds)
     return [
         (
             i / args.rate,
+            "",
             {
                 "model": args.model,
                 "messages": [
@@ -57,11 +63,23 @@ def synthetic(args: argparse.Namespace) -> list[tuple[float, dict]]:
     ]
 
 
-def replay(path: str, speed: float) -> list[tuple[float, dict]]:
+def replay(path: str, speed: float) -> list[tuple[float, str, dict]]:
     with open(path) as f:
         rows = [json.loads(line) for line in f if line.strip()]
     start = rows[0]["t"]
-    return [((row["t"] - start) / speed, row["body"]) for row in rows]
+    return [((row["t"] - start) / speed, row["app"], row["body"]) for row in rows]
+
+
+def keys(path: str) -> dict[str, str]:
+    """{app: key} from "<app> <key>" lines; a bare key is the key for every app ("")."""
+    found = {}
+    with open(path) as f:
+        for line in f:
+            if m := re.fullmatch(r"\s*([a-z0-9-]+)\s+(gwk_\S+)\s*", line):
+                found[m.group(1)] = m.group(2)
+            elif m := re.search(r"gwk_\S+", line):
+                found[""] = m.group(0)
+    return found
 
 
 def payload(body: dict, key: str) -> bytes:
@@ -120,13 +138,16 @@ async def one(pool: Pool, start: float, at: float, body: dict, key: str) -> Resu
     await asyncio.sleep(max(0.0, start + at - time.perf_counter()))
     t0 = start + at
     stream = bool(body.get("stream"))
+    feature = body.get("gateway", {}).get("feature", "")
     try:
         conn = await pool.get()
         conn[1].write(payload(body, key))
         status, data, headers, first = await read_response(conn[0], t0)
         pool.put(conn)
     except (OSError, asyncio.IncompleteReadError, ValueError, IndexError):
-        return Result(at, 0, False, (time.perf_counter() - t0) * 1000, None, stream, "", "")
+        return Result(
+            at, 0, False, (time.perf_counter() - t0) * 1000, None, stream, "", "", feature
+        )
     ok = status == 200 and (not stream or (b"data: [DONE]" in data and b'"error"' not in data))
     model = m.group(1).decode() if (m := MODEL_RE.search(data)) else ""
     return Result(
@@ -138,6 +159,8 @@ async def one(pool: Pool, start: float, at: float, body: dict, key: str) -> Resu
         stream,
         model,
         headers.get(b"x-gateway-cache", b"").decode(),
+        feature,
+        m.group(1).decode() if (m := TAG_RE.search(data)) else "",
     )
 
 
@@ -177,13 +200,17 @@ def report(results: list[Result], took: float) -> None:
         print("failures by second sent:", dict(sorted(failed.items())))
 
 
-async def run(plan: list[tuple[float, dict]], args: argparse.Namespace, key: str) -> list[Result]:
+async def run(
+    plan: list[tuple[float, str, dict]], args: argparse.Namespace, by_app: dict[str, str]
+) -> list[Result]:
     pool = Pool(args.port)
     start = time.perf_counter() + 0.5
     if args.kill:
         loop = asyncio.get_running_loop()
         loop.call_at(loop.time() + 0.5 + args.kill_at, os.kill, args.kill, signal.SIGKILL)
-    results = await asyncio.gather(*(one(pool, start, at, body, key) for at, body in plan))
+    results = await asyncio.gather(
+        *(one(pool, start, at, body, by_app.get(app) or by_app[""]) for at, app, body in plan)
+    )
     report(results, time.perf_counter() - start)
     return results
 
@@ -202,10 +229,8 @@ def main() -> None:
     p.add_argument("--kill-at", type=float, default=20.0)
     p.add_argument("--out", help="write every result here as JSON lines")
     args = p.parse_args()
-    with open(args.key_file) as f:
-        key = m.group(0) if (m := re.search(r"gwk_\S+", f.read())) else ""
     plan = replay(args.traffic, args.speed) if args.traffic else synthetic(args)
-    results = asyncio.run(run(plan, args, key))
+    results = asyncio.run(run(plan, args, keys(args.key_file)))
     if args.out:
         with open(args.out, "w") as f:
             f.writelines(json.dumps(asdict(x)) + "\n" for x in results)

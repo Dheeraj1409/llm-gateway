@@ -9,6 +9,7 @@
 | `grafana/dashboards/spend.json` | **LLM Gateway: spend**: cost per app/feature/model per day, budgets, top-spending features, cache savings (Postgres ledger) |
 | `grafana/provisioning/` | Data sources and the dashboard folder, loaded at Grafana's start |
 | `postgres/ledger-reader.sql` | Grafana's read-only Postgres login |
+| `haproxy/haproxy.cfg` | Load balancer for the `replicas` profile: two gateway copies, liveness checks, least-connections, retries only on connection failure |
 
 Two data sources, on purpose. Prometheus answers "what is happening now": rates, percentiles,
 errors, per process. Money comes from the usage ledger (`usage_daily`), the record the budgets
