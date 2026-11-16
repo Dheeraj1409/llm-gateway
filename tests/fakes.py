@@ -91,8 +91,9 @@ class FakeProvider:
     """An in-memory adapter (chat and embeddings) for testing the pipeline without HTTP.
 
     The answer is "Hello there"; streamed: role + "Hello", " there", the finish chunk, the usage
-    chunk. Set `pieces` to answer with other text, streamed in those pieces, and `tool_calls` to
-    add tool calls to a non-streamed answer. `requests` holds every request it was sent. Set
+    chunk. Set `pieces` to answer with other text, streamed in those pieces, `answers` to answer
+    each call in turn with other pieces (then `pieces`), and `tool_calls` to add tool calls to a
+    non-streamed answer. `requests` holds every request it was sent. Set
     `error` to raise it before chunk number `fail_at` (0 = before the first), or `hang_at` to
     stall there forever, like a slow provider. `failures[model]` decides that model's next
     calls, one each, in order, before anything else: an error fails the call, None lets it
@@ -109,6 +110,7 @@ class FakeProvider:
         self.stream_closed = False
         self.finish_reason: FinishReason = "stop"
         self.pieces = ["Hello", " there"]
+        self.answers: list[list[str]] = []
         self.tool_calls: list[ToolCall] | None = None
         self.requests: list[ChatCompletionRequest] = []
 
@@ -125,7 +127,7 @@ class FakeProvider:
         self._called(model)
         if self.error is not None:
             raise self.error
-        message = ResponseMessage(content="".join(self.pieces), tool_calls=self.tool_calls)
+        message = ResponseMessage(content="".join(self._pieces()), tool_calls=self.tool_calls)
         return ChatCompletion(
             id="upstream-id",
             created=0,
@@ -140,7 +142,7 @@ class FakeProvider:
         self.requests.append(req)
         self._called(model)
         try:
-            for i, chunk in enumerate(stream_chunks(model, self.finish_reason, self.pieces)):
+            for i, chunk in enumerate(stream_chunks(model, self.finish_reason, self._pieces())):
                 if self.error is not None and i == self.fail_at:
                     raise self.error
                 if i == self.hang_at:
@@ -148,6 +150,9 @@ class FakeProvider:
                 yield chunk
         finally:
             self.stream_closed = True
+
+    def _pieces(self) -> list[str]:
+        return self.answers.pop(0) if self.answers else self.pieces
 
     async def embed(self, req: EmbeddingRequest, model: str) -> EmbeddingResponse:
         self._called(model)

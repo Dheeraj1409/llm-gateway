@@ -62,6 +62,12 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
             fields["injection"] = ctx.injection
         if ctx.denied is not None:
             fields["denied"] = ctx.denied
+        if ctx.leaks:
+            fields |= {"pii_leaked": ctx.leaks, "leak_action": ctx.leak_action}
+        if ctx.format_error is not None:
+            fields["format_error"] = ctx.format_error
+        if ctx.reprompt is not None:
+            fields["reprompt"] = ctx.reprompt
         if ctx.budget is not None:
             fields["budget"] = ctx.budget
         if ctx.rate_limit is not None:
@@ -94,7 +100,7 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
         if ctx.stream and (ttft := t.ttft_ns()) is not None:
             fields["ttft_ms"] = ms(ttft)
         if (attempts := len(t.llm_steps())) > 1:
-            # upstream_ms then sums every attempt
+            # upstream_ms then sums every attempt, a re-prompt's included
             fields |= {
                 "attempts": attempts,
                 "attempt_errors": ctx.attempt_errors,

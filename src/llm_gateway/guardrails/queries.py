@@ -12,14 +12,14 @@ from llm_gateway.db import guardrail_rules
 from llm_gateway.guardrails.policy import GuardrailPolicy
 
 _c = guardrail_rules.c
-COLUMNS = (_c.feature, _c.pii, _c.restore, _c.injection, _c.deny)
+COLUMNS = (_c.feature, _c.pii, _c.restore, _c.injection, _c.deny, _c.leaks, _c.format)
 
 
 def to_policies(rows: Iterable[Sequence[Any]]) -> dict[str, GuardrailPolicy]:
-    """(feature, pii, restore, injection, deny) rows, by feature."""
+    """(feature, pii, restore, injection, deny, leaks, format) rows, by feature."""
     return {
-        feature: GuardrailPolicy(pii, restore, injection, tuple(deny))
-        for feature, pii, restore, injection, deny in rows
+        feature: GuardrailPolicy(pii, restore, injection, tuple(deny), leaks, format)
+        for feature, pii, restore, injection, deny, leaks, format in rows
     }
 
 
@@ -41,6 +41,8 @@ async def set_policy(
             "restore": policy.restore,
             "injection": policy.injection,
             "deny": list(policy.deny),
+            "leaks": policy.leaks,
+            "format": policy.format,
         }
         stmt = (
             insert(guardrail_rules)

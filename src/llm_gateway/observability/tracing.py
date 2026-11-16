@@ -7,8 +7,8 @@ which Langfuse reads as a generation. Usage and finish reason go on the last cal
 The `langfuse.*` attributes are for what the conventions don't cover; Langfuse wants
 trace-level ones (user, metadata) on every span.
 
-Prompts and completions are not exported yet. The pipeline masks personal data in requests
-(pipeline/guardrails.py); exporting the masked text waits for the output checks (Topic 13).
+Prompts and completions are not exported yet: that waits for the Langfuse setup, with a
+per-app opt-in and a retention period (the spec's "full prompts only when an app turns it on").
 
 Export never slows a request: the BatchSpanProcessor queues spans and a background thread
 sends them. If the backend is down, the queue fills and new spans are dropped.
@@ -119,6 +119,13 @@ def _root_attributes(x: Exchange) -> dict[str, Any]:
             attributes["gateway.injection"] = ctx.injection
         if ctx.denied is not None:
             attributes["gateway.denied"] = ctx.denied
+        if ctx.leaks:
+            attributes["gateway.pii_leaked"] = sum(ctx.leaks.values())
+            attributes["gateway.leak_action"] = ctx.leak_action or ""
+        if ctx.format_error is not None:
+            attributes["gateway.format_error"] = ctx.format_error
+        if ctx.reprompt is not None:
+            attributes["gateway.reprompt"] = ctx.reprompt
         if ctx.budget is not None:
             attributes["gateway.budget"] = ctx.budget
         if ctx.rate_limit is not None:
@@ -187,8 +194,8 @@ def _llm_attributes(ctx: RequestContext, step: Step, t: Timeline, *, last: bool)
         attributes["gen_ai.usage.cost"] = ctx.cost / NANO_PER_USD  # Langfuse: the total cost
     if ctx.finish_reason is not None:
         attributes["gen_ai.response.finish_reasons"] = [ctx.finish_reason]
-    if ctx.stream and t.first_byte is not None:
-        first = datetime.fromtimestamp(t.wall(t.first_byte) / 1e9, UTC)
+    if ctx.stream and t.first_token is not None:
+        first = datetime.fromtimestamp(t.wall(t.first_token) / 1e9, UTC)
         attributes["langfuse.observation.completion_start_time"] = first.isoformat()
     return attributes
 

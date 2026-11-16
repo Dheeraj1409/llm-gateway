@@ -25,13 +25,16 @@ class Step:
 
 
 class Timeline:
-    __slots__ = ("end", "first_byte", "start", "steps", "wall_start")
+    __slots__ = ("end", "first_token", "start", "steps", "wall_start")
 
     def __init__(self) -> None:
         self.start = time.perf_counter_ns()
         self.wall_start = time.time_ns()  # the same instant on the wall clock, for span times
         self.steps: list[Step] = []
-        self.first_byte: int | None = None  # when the response body started going out
+        # Streams: when the first text (content or tool call arguments) went out. Not the first
+        # byte: a stream can start with a chunk that holds none (the role; or the first word,
+        # held back by the output guardrails), and the time to first word is what users see.
+        self.first_token: int | None = None
         self.end = 0  # set by close()
 
     now = staticmethod(time.perf_counter_ns)
@@ -89,7 +92,7 @@ class Timeline:
         return [s for s in self.steps if s.name == LLM_STEP]
 
     def ttft_ns(self) -> int | None:
-        return None if self.first_byte is None else self.first_byte - self.start
+        return None if self.first_token is None else self.first_token - self.start
 
 
 def ms(ns: int) -> float:

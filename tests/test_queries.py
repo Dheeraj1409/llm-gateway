@@ -203,13 +203,14 @@ async def test_a_key_brings_its_apps_guardrail_rules_only(engine: AsyncEngine) -
     await queries.create_app(engine, "careerpilot")
     draft = GuardrailPolicy(restore=False, injection="block", deny=("salary of", "competitor x"))
     await guarding.set_policy(engine, "blog-writer", "draft", draft)
-    await guarding.set_policy(engine, "blog-writer", "parse", GuardrailPolicy(pii="off"))
+    parse = GuardrailPolicy(pii="off", leaks="redact", format="flag")
+    await guarding.set_policy(engine, "blog-writer", "parse", parse)
     await guarding.set_policy(engine, "careerpilot", "match", GuardrailPolicy(injection="off"))
     await caching.set_policy(engine, "blog-writer", "faq", CachePolicy(ttl_s=60))
     _, secret = await queries.create_key(engine, "blog-writer", "prod")
     found = await queries.find_active_key(engine, keys.digest(secret))
     assert found is not None
-    assert found.guardrails == {"draft": draft, "parse": GuardrailPolicy(pii="off")}
+    assert found.guardrails == {"draft": draft, "parse": parse}
     assert found.caching == {"faq": CachePolicy(ttl_s=60)}  # columns still line up
     assert found.limits == RateLimits() and found.budgets == Budgets()
 
@@ -233,6 +234,8 @@ async def test_setting_a_guardrail_rule_replaces_it_and_none_deletes_it(
         {"pii": "hash"},
         {"injection": "warn"},
         {"deny": ["x"] * 101},
+        {"leaks": "mask"},
+        {"format": "repair"},
     ],
 )
 async def test_the_schema_rejects_a_bad_guardrail_rule(

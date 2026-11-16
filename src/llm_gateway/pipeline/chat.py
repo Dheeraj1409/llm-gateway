@@ -6,7 +6,9 @@ call, and output guardrails may call the provider again. So each step is an expl
     input guardrails (pipeline/guardrails.py): scan, mask
           -> route -> cache lookup (pipeline/cache.py): a hit is the answer
           -> budgets, rate limits (pipeline/admission.py)
-          -> provider call (retries + fallback: pipeline/retry.py) -> settle -> cache store
+          -> provider call (retries + fallback: pipeline/retry.py)
+          -> output guardrails (pipeline/output.py): format (maybe a second call), leaks
+          -> settle -> cache store
           -> restore the masked values in what goes to the client
 
 The guardrails come first so that nothing after them sees personal data, and a request they
@@ -15,8 +17,9 @@ refuse costs nothing. Routing comes next because it does no I/O and can refuse t
 touches Redis. It also gives the cache the concrete model to key on, and the budget check the
 price to reserve at. The cache stores the model's answer as it came, placeholders included.
 
-The app key is already checked (api/auth.py) when these run. Output guardrails (Topic 13) go
-after the provider call, before the cache store, so an answer they reject is never stored.
+The app key is already checked (api/auth.py) when these run. The output guardrails run before
+the cache store, so the cache holds only answers that passed them. A re-asked answer is part of
+the same request: admitted once, charged for both calls, with the usage of both in its reply.
 Each step records its time on ctx.timeline; the middleware logs the request and builds its
 metrics and trace once the response is sent.
 """
@@ -31,15 +34,17 @@ from pydantic import BaseModel
 from pydantic_core import to_json
 
 from llm_gateway.cache.entry import Entry
-from llm_gateway.errors import from_upstream
+from llm_gateway.errors import GatewayError, from_upstream
 from llm_gateway.guardrails import pii
+from llm_gateway.guardrails.formats import Problem
 from llm_gateway.limits import tokens
 from llm_gateway.observability.timeline import Timeline
-from llm_gateway.pipeline import guardrails
+from llm_gateway.pipeline import guardrails, output
 from llm_gateway.pipeline.admission import Admission, Ticket
 from llm_gateway.pipeline.cache import Cache, Lookup
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.pipeline.guardrails import ChunkRestorer
+from llm_gateway.pipeline.output import Checks, StreamGuard
 from llm_gateway.pipeline.retry import with_fallback
 from llm_gateway.providers.base import UpstreamError
 from llm_gateway.routing.circuit import Permit
@@ -67,13 +72,16 @@ async def complete(
 ) -> ChatCompletion:
     checked = guardrails.check(ctx, req)
     req = checked.req
+    checks = output.prepare(ctx, req)
     plan = _route(ctx, req, router)
     lookup = await cache.lookup(ctx, req, plan.routes[0].model.id)
     if lookup.hit is not None:
         admission.record_cache_hit(ctx, lookup.hit)
         reply = _cached_completion(ctx, lookup.hit)
     else:
-        reply = await _call(ctx, req, plan, admission, cache, lookup)
+        reply = await _call(ctx, req, plan, admission, checks)
+        output.check_leaks(ctx, checks, reply)
+        _store(ctx, reply, cache, lookup)
     return reply if checked.values is None else guardrails.restore(reply, checked.values)
 
 
@@ -82,18 +90,58 @@ async def _call(
     req: ChatCompletionRequest,
     plan: ChatPlan,
     admission: Admission,
-    cache: Cache,
-    lookup: Lookup,
+    checks: Checks,
 ) -> ChatCompletion:
     ticket = await admission.admit(ctx, plan.routes[0].model.price, tokens.output_cap(req))
     try:
         reply = await with_fallback(ctx, plan.routes, partial(_complete, ctx, req))
+        if (problem := output.format_problem(checks, reply)) is not None:
+            ctx.format_error = problem.kind
+            if checks.reprompt:
+                reply = await _reprompt(ctx, req, plan, checks, reply, problem)
     finally:
         ticket.settle(ctx, generated=False)
-    choice = reply.choices[0]
-    if choice.finish_reason == "stop" and choice.message.content and not choice.message.tool_calls:
-        cache.save(lookup, ctx, choice.message.content)
     return reply
+
+
+async def _reprompt(
+    ctx: RequestContext,
+    req: ChatCompletionRequest,
+    plan: ChatPlan,
+    checks: Checks,
+    first: ChatCompletion,
+    problem: Problem,
+) -> ChatCompletion:
+    """Asks the model that wrote `first` once more, and returns its second answer, or `first` if
+    the call fails: a wrong answer is still better than an error. Only that model: the other
+    models of the tier didn't write the answer it is asked to fix, and its price stays the
+    price of both calls."""
+    route = next(r for r in plan.routes if r.model.id == ctx.model)
+    again = output.reprompt_request(req, checks, first, problem)
+    try:
+        reply = await with_fallback(ctx, [route], partial(_complete, ctx, again))
+    except GatewayError:
+        ctx.reprompt = "failed"
+        ctx.outcome, ctx.upstream_error, ctx.upstream_detail = "ok", None, None  # first's
+        return first
+    ctx.reprompt = "unfixed" if output.format_problem(checks, reply) else "fixed"
+    used = first.usage
+    reply.usage = Usage(
+        prompt_tokens=used.prompt_tokens + reply.usage.prompt_tokens,
+        completion_tokens=used.completion_tokens + reply.usage.completion_tokens,
+        total_tokens=used.total_tokens + reply.usage.total_tokens,
+    )
+    ctx.prompt_tokens = reply.usage.prompt_tokens
+    ctx.completion_tokens = reply.usage.completion_tokens
+    return reply
+
+
+def _store(ctx: RequestContext, reply: ChatCompletion, cache: Cache, lookup: Lookup) -> None:
+    choice = reply.choices[0]
+    message = choice.message
+    if choice.finish_reason == "stop" and message.content and not message.tool_calls:
+        if ctx.answer_clean:  # else it's flagged, or still the wrong format: never replayed
+            cache.save(lookup, ctx, message.content)
 
 
 async def _complete(
@@ -129,6 +177,7 @@ async def open_stream(
     ordinary HTTP error, and lets it be retried or fall back."""
     checked = guardrails.check(ctx, req)
     req = checked.req
+    checks = output.prepare(ctx, req)
     plan = _route(ctx, req, router)
     lookup = await cache.lookup(ctx, req, plan.routes[0].model.id)
     if lookup.hit is not None:
@@ -144,7 +193,9 @@ async def open_stream(
         ticket.settle(ctx, generated=False)
         raise
     restorer = None if checked.values is None else ChunkRestorer(checked.values)
-    return _relay(ctx, req, started, ticket, _Store(cache, lookup), restorer)
+    return _relay(
+        ctx, req, started, ticket, _Store(cache, lookup), StreamGuard(ctx, checks, restorer)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,23 +242,25 @@ async def _relay(
     started: _Started,
     ticket: Ticket,
     store: _Store,
-    restorer: ChunkRestorer | None,
+    guard: StreamGuard,
 ) -> AsyncGenerator[bytes]:
-    """SSE events for the client. [DONE] goes out only after a complete answer. A failure
-    after the first byte can't change the 200, so it goes out as an error event in our
-    envelope, which the OpenAI SDK raises as APIError. The model's circuit hears how the
-    stream ended: done, failed, or neither (the client left). If the client leaves, closing
-    this generator closes the chunks, which drops the upstream connection and stops
-    generation."""
+    """SSE events for the client. [DONE] goes out only after a complete answer, or after the
+    chunk a leak stopped (finish_reason "content_filter"). A failure after the first byte can't
+    change the 200, so it goes out as an error event in our envelope, which the OpenAI SDK
+    raises as APIError. The model's circuit hears how the stream ended: done, failed, or
+    neither (the client left). If the client leaves, or a leak stops the stream, closing the
+    chunks drops the upstream connection, which stops generation."""
     send_usage = req.stream_options is not None and req.stream_options.include_usage
     circuit, last = started.route.circuit, DONE
     try:
         async with aclosing(started.chunks) as chunks:
-            if event := _event(ctx, started.first, send_usage, restorer):
-                yield event
-            async for chunk in chunks:
-                if event := _event(ctx, chunk, send_usage, restorer):
+            chunk: ChatCompletionChunk | None = started.first
+            while chunk is not None:
+                if event := _event(ctx, chunk, send_usage, guard):
                     yield event
+                if guard.blocked:
+                    break
+                chunk = await anext(chunks, None)
         ctx.outcome = "ok"
         circuit.succeeded(started.permit)
     except UpstreamError as e:
@@ -220,20 +273,18 @@ async def _relay(
             circuit.release(started.permit)
         ctx.end_call(started.start)
         ticket.settle(ctx, generated=True)
-        if ctx.outcome == "ok" and ctx.finish_reason == "stop":
+        guard.finish(ctx)
+        if ctx.outcome == "ok" and ctx.finish_reason == "stop" and ctx.answer_clean:
             store.cache.save(store.lookup, ctx, "".join(ctx.output_text))
     yield last
 
 
 def _event(
-    ctx: RequestContext,
-    chunk: ChatCompletionChunk,
-    send_usage: bool,
-    restorer: ChunkRestorer | None,
+    ctx: RequestContext, chunk: ChatCompletionChunk, send_usage: bool, guard: StreamGuard
 ) -> bytes | None:
     """The chunk as an SSE event, or None to drop it. Adapters always ask for usage (limits and
     budgets need it); the client gets the usage chunk only if it asked, as with OpenAI. ctx
-    records the model's text as it came; the client gets it restored."""
+    records the model's text as it came; the client gets it checked and restored."""
     chunk.id = ctx.completion_id
     if chunk.usage is not None:
         ctx.prompt_tokens = chunk.usage.prompt_tokens
@@ -246,8 +297,9 @@ def _event(
         ctx.output_text.append(choice.delta.content)
     if choice.finish_reason is not None:
         ctx.finish_reason = choice.finish_reason
-    if restorer is not None:
-        restorer(choice)
+    guard(ctx, choice)
+    if ctx.timeline.first_token is None and (choice.delta.content or choice.delta.tool_calls):
+        ctx.timeline.first_token = Timeline.now()
     return _sse(chunk)
 
 

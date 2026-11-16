@@ -43,9 +43,9 @@ LLM_REQUESTS = Counter(
 )
 ATTEMPTS = Counter(
     "gateway_llm_attempts",
-    "Calls to a model, each retry and fallback counted: the provider's own error rate, which "
-    "gateway_llm_requests hides once a retry or fallback has answered. outcome: ok, "
-    "interrupted, or the upstream error kind.",
+    "Calls to a model, each retry, fallback and format re-prompt counted: the provider's own "
+    "error rate, which gateway_llm_requests hides once a retry or fallback has answered. "
+    "outcome: ok, interrupted, or the upstream error kind.",
     ["endpoint", "provider", "model", "outcome"],
 )
 CIRCUIT_STATE = Gauge(
@@ -118,6 +118,19 @@ GUARDRAIL = Counter(
     "before switching a feature from flag to block.",
     ["app", "feature", "check", "action"],
 )
+PII_LEAKED = Counter(
+    "gateway_pii_leaked",
+    "Personal data in answers that their requests didn't hold, by type: each distinct value "
+    "once per answer.",
+    ["app", "feature", "type"],
+)
+GUARDRAIL_OUTPUT = Counter(
+    "gateway_guardrail_output",
+    "Answers an output check matched, by model, check and action. pii_leak: flagged (let "
+    "through), redacted or blocked. format: fixed (by the re-prompt) or flagged (the answer that "
+    "went out isn't the JSON asked for). The format rate per model is a routing signal.",
+    ["app", "feature", "model", "check", "action"],
+)
 CACHE = Counter(
     "gateway_cache_requests",
     "Chat requests by what the cache did: exact_hit, semantic_hit, miss, unavailable, or why "
@@ -161,8 +174,11 @@ def record(x: "Exchange") -> None:
     feature = feature_label(ctx.app_id, ctx.feature)
     outcome = ctx.upstream_error or ctx.outcome
     LLM_REQUESTS.labels(ctx.endpoint, ctx.app_id, feature, provider, model, outcome).inc()
-    for step in t.llm_steps():
-        attempt = step.error or ctx.outcome  # only the last attempt can end without an error
+    steps = t.llm_steps()
+    for i, step in enumerate(steps):
+        # The last attempt ended as the request did; each earlier one failed, or answered before
+        # a format re-prompt.
+        attempt = step.error or (ctx.outcome if i == len(steps) - 1 else "ok")
         ATTEMPTS.labels(ctx.endpoint, step.provider or "", step.model or "", attempt).inc()
     if ctx.prompt_tokens is not None:
         TOKENS.labels(ctx.app_id, feature, provider, model, "prompt").inc(ctx.prompt_tokens)
@@ -183,7 +199,7 @@ def record(x: "Exchange") -> None:
 
 
 def _record_guardrails(ctx: "RequestContext") -> None:
-    if not (ctx.pii_masked or ctx.injection or ctx.denied):
+    if not (ctx.pii_masked or ctx.injection or ctx.denied or ctx.leaks or ctx.format_error):
         return
     feature = feature_label(ctx.app_id, ctx.feature)
     for kind, count in ctx.pii_masked.items():
@@ -193,6 +209,14 @@ def _record_guardrails(ctx: "RequestContext") -> None:
         GUARDRAIL.labels(ctx.app_id, feature, "prompt_injection", action).inc()
     if ctx.denied is not None:
         GUARDRAIL.labels(ctx.app_id, feature, "disallowed", "blocked").inc()
+    model = ctx.model or ""
+    for kind, count in ctx.leaks.items():
+        PII_LEAKED.labels(ctx.app_id, feature, kind).inc(count)
+    if ctx.leak_action is not None:
+        GUARDRAIL_OUTPUT.labels(ctx.app_id, feature, model, "pii_leak", ctx.leak_action).inc()
+    if ctx.format_error is not None:
+        action = "flagged" if ctx.format_failed else "fixed"
+        GUARDRAIL_OUTPUT.labels(ctx.app_id, feature, model, "format", action).inc()
 
 
 def _record_cache(x: "Exchange") -> None:

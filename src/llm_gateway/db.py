@@ -141,8 +141,8 @@ cache_rules = Table(
     CheckConstraint(f"ttl_s BETWEEN 1 AND {MAX_TTL_S}", name="ttl_range"),
 )
 
-# The admin's input guardrails for one feature of an app (guardrails/policy.py), read with the
-# app's keys.
+# The admin's guardrails for one feature of an app (guardrails/policy.py), read with the app's
+# keys.
 guardrail_rules = Table(
     "guardrail_rules",
     metadata,
@@ -152,11 +152,15 @@ guardrail_rules = Table(
     Column("restore", Boolean, nullable=False),
     Column("injection", Text, nullable=False),  # off, flag, block
     Column("deny", ARRAY(Text), nullable=False, server_default=text("'{}'")),  # normalized
+    Column("leaks", Text, nullable=False, server_default="flag"),  # off, flag, redact, block
+    Column("format", Text, nullable=False, server_default="reprompt"),  # off, flag, reprompt
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint(f"feature ~ '{FEATURE}'", name="feature_is_slug"),
     CheckConstraint("pii IN ('mask', 'off')", name="pii_known"),
     CheckConstraint("injection IN ('off', 'flag', 'block')", name="injection_known"),
     CheckConstraint(f"cardinality(deny) <= {MAX_DENY_PHRASES}", name="deny_limit"),
+    CheckConstraint("leaks IN ('off', 'flag', 'redact', 'block')", name="leaks_known"),
+    CheckConstraint("format IN ('off', 'flag', 'reprompt')", name="format_known"),
 )
 
 

@@ -6,6 +6,7 @@ from llm_gateway.cache.policy import DEFAULT_POLICY, CachePolicy
 from llm_gateway.cache.policy import Option as CacheOption
 from llm_gateway.cache.policy import Result as CacheResult
 from llm_gateway.cache.policy import Semantic as CacheSemantic
+from llm_gateway.guardrails.formats import FormatError
 from llm_gateway.guardrails.policy import DEFAULT_GUARDRAILS, GuardrailPolicy
 from llm_gateway.limits.budget import Budgets, BudgetStatus
 from llm_gateway.limits.rate import LimitName, RateLimits, Status
@@ -16,6 +17,10 @@ from llm_gateway.routing.rules import Arm, RouteSource, RoutingRule
 from llm_gateway.schemas.chat import FinishReason
 
 Outcome = Literal["ok", "error", "interrupted"]
+# fixed: the second answer is the JSON asked for. unfixed: it isn't either. failed: the second
+# call failed, so the first answer went out.
+Reprompt = Literal["fixed", "unfixed", "failed"]
+_LEAK_ACTIONS = {"flag": "flagged", "redact": "redacted", "block": "blocked"}
 
 
 @dataclass(slots=True)
@@ -75,10 +80,42 @@ class RequestContext:
     output_text: list[str] = field(default_factory=list[str])  # streamed content, in pieces
     cost: int | None = None  # nano-dollars charged; set once the request has settled
 
+    # Output guardrails (pipeline/output.py), on the answer that went out. Never values.
+    leaks: dict[str, int] = field(default_factory=dict[str, int])  # values the model brought
+    format_error: FormatError | None = None  # what was wrong with the (first) answer's format
+    reprompt: Reprompt | None = None  # set if the model was asked once more
+
     @property
     def flagged(self) -> bool:
         """A prompt injection was found, and the request went through."""
         return self.injection is not None and self.guardrails.injection == "flag"
+
+    @property
+    def leak_action(self) -> str | None:
+        """What was done about the leaks found: flagged, redacted or blocked."""
+        return _LEAK_ACTIONS.get(self.guardrails.leaks) if self.leaks else None
+
+    @property
+    def format_failed(self) -> bool:
+        """The answer that went out isn't the JSON the request asked for."""
+        return self.format_error is not None and self.reprompt != "fixed"
+
+    @property
+    def answer_clean(self) -> bool:
+        """The answer passed the output checks, or wasn't checked: the cache may store it."""
+        return not self.leaks and not self.format_failed
+
+    @property
+    def flags(self) -> list[str]:
+        """What the checks found and let through, for x-gateway-flagged."""
+        flags: list[str] = []
+        if self.flagged:
+            flags.append("prompt_injection")
+        if self.leak_action == "flagged":
+            flags.append("pii_leak")
+        if self.format_failed:
+            flags.append("invalid_format")
+        return flags
 
     @property
     def completion_id(self) -> str:

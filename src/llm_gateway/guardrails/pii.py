@@ -116,7 +116,7 @@ class Masker:
     def __init__(self) -> None:
         self.values: dict[str, str] = {}  # placeholder -> the value it replaced, as first written
         self.counts: dict[str, int] = {}  # distinct values masked, by type in lower case
-        self._by_value: dict[str, str] = {}  # type and value written one way -> placeholder
+        self._by_value: dict[str, str] = {}  # value_key -> placeholder
 
     def mask(self, text: str) -> str:
         """The text with each value replaced; the same object if there was none."""
@@ -132,8 +132,7 @@ class Masker:
         return "".join(pieces)
 
     def _placeholder(self, kind: str, value: str) -> str:
-        key = f"{kind}:{_canonical(kind, value)}"
-        if (placeholder := self._by_value.get(key)) is None:
+        if (placeholder := self._by_value.get(key := value_key(kind, value))) is None:
             name = kind.lower()
             self.counts[name] = number = self.counts.get(name, 0) + 1
             placeholder = self._by_value[key] = f"[{kind}_{number}]"
@@ -198,6 +197,11 @@ def _kind(group: str | None, value: str) -> str | None:
             return "PHONE" if 8 <= sum(c.isdigit() for c in value) <= 15 else None
         case _:
             return group
+
+
+def value_key(kind: str, value: str) -> str:
+    """The same for every way of writing one value, e.g. +91 98765-43210 and 09876543210."""
+    return f"{kind}:{_canonical(kind, value)}"
 
 
 def _canonical(kind: str, value: str) -> str:

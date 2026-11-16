@@ -67,8 +67,6 @@ class ObservabilityMiddleware:
                 MutableHeaders(scope=message).append("X-Request-Id", request_id)
                 await send(message)
                 return
-            if timeline.first_byte is None and message.get("body"):
-                timeline.first_byte = timeline.now()
             await send(message)
             if message["type"] == "http.response.body" and not message.get("more_body"):
                 # The client has the whole response. What runs after (a stream's teardown,

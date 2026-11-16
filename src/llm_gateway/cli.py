@@ -13,7 +13,9 @@
     gateway-admin purge-cache blog-writer [faq]
     gateway-admin guardrails blog-writer [draft] [--pii mask|off] [--restore on|off]
                                          [--injection off|flag|block]
-                                         [--deny "salary of" --deny ...] [--no-deny] [--reset]
+                                         [--deny "salary of" --deny ...] [--no-deny]
+                                         [--leaks off|flag|redact|block]
+                                         [--format off|flag|reprompt] [--reset]
     gateway-admin fetch-embedder
 
 `limits` shows the app's rate limits and changes the ones given; "none" removes a limit.
@@ -119,6 +121,8 @@ def _parser() -> argparse.ArgumentParser:
     guard.add_argument("--injection", choices=("off", "flag", "block"), default=_UNCHANGED)
     guard.add_argument("--deny", type=_phrase, action="append", help="a phrase to refuse")
     guard.add_argument("--no-deny", action="store_true", help="empty the deny list")
+    guard.add_argument("--leaks", choices=("off", "flag", "redact", "block"), default=_UNCHANGED)
+    guard.add_argument("--format", choices=("off", "flag", "reprompt"), default=_UNCHANGED)
     guard.add_argument("--reset", action="store_true", help="back to the default")
     commands.add_parser("fetch-embedder", help="download the semantic cache's model")
     return parser
@@ -367,7 +371,7 @@ def _describe_cache(feature: str, policy: CachePolicy) -> str:
     return text
 
 
-_GUARDRAIL_FLAGS = ("pii", "restore", "injection")
+_GUARDRAIL_FLAGS = ("pii", "restore", "injection", "leaks", "format")
 
 
 async def _guardrails(engine: AsyncEngine, args: argparse.Namespace) -> int:
@@ -398,6 +402,8 @@ async def _guardrails(engine: AsyncEngine, args: argparse.Namespace) -> int:
                 old.restore if "restore" not in changes else changes["restore"] == "on",
                 _changed_value(changes.get("injection", _UNCHANGED), old.injection),
                 deny,
+                _changed_value(changes.get("leaks", _UNCHANGED), old.leaks),
+                _changed_value(changes.get("format", _UNCHANGED), old.format),
             )
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
@@ -406,6 +412,8 @@ async def _guardrails(engine: AsyncEngine, args: argparse.Namespace) -> int:
         policies[args.feature] = policy
     if args.reset or changing:
         print(f"gateway processes apply the change within {get_settings().auth_cache_ttl_s:g} s")
+        if "leaks" in changes or "format" in changes:
+            print("cached answers were checked as the old rule said: purge-cache removes them")
     print(_describe_guardrails(args.feature, policies.get(args.feature, DEFAULT_GUARDRAILS)))
     return 0
 
@@ -413,7 +421,7 @@ async def _guardrails(engine: AsyncEngine, args: argparse.Namespace) -> int:
 def _describe_guardrails(feature: str, policy: GuardrailPolicy) -> str:
     restore = ", restore" if policy.restore else ", no restore"
     text = f"{feature:<16} pii {policy.pii}{restore if policy.pii == 'mask' else ''}"
-    text += f", injection {policy.injection}"
+    text += f", injection {policy.injection}, leaks {policy.leaks}, format {policy.format}"
     if policy.deny:
         text += f", deny ({len(policy.deny)}/{MAX_DENY_PHRASES}): " + "; ".join(policy.deny)
     return text

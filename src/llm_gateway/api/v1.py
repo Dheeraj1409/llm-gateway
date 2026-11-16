@@ -1,9 +1,11 @@
 """The OpenAI-compatible routes. FastAPI validates the body; the pipeline does the rest.
 
 Chat responses say what the cache did in `x-gateway-cache` (cache/policy.py Result: exact_hit,
-miss, temperature, ...), and a cached answer's age in seconds in `Age`, as HTTP caches do. A
-request the input guardrails flagged but let through says so in `x-gateway-flagged`
-(prompt_injection), so the app can act on it, e.g. by not running the model's tool calls.
+miss, temperature, ...), and a cached answer's age in seconds in `Age`, as HTTP caches do.
+`x-gateway-flagged` lists what the guardrails found and let through: prompt_injection (in the
+request), pii_leak and invalid_format (in the answer), so the app can act on it, e.g. by not
+running the model's tool calls. A stream's headers go out before its answer is checked, so for
+streams it can only say prompt_injection.
 """
 
 import time
@@ -99,8 +101,8 @@ def _context(
 
 def _headers(ctx: RequestContext) -> dict[str, str]:
     headers: dict[str, str] = {}
-    if ctx.flagged:
-        headers["x-gateway-flagged"] = "prompt_injection"
+    if flags := ctx.flags:
+        headers["x-gateway-flagged"] = ", ".join(flags)
     if ctx.cache is not None:
         headers["x-gateway-cache"] = ctx.cache
     if ctx.cache_hit is not None:
