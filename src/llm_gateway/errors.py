@@ -56,6 +56,13 @@ class InvalidRequestError(GatewayError):
     error_type = "invalid_request_error"
 
 
+class GuardrailError(InvalidRequestError):
+    """The feature's input guardrails refused the request. The same request gets the same answer,
+    and a 400 stops the SDK retrying it."""
+
+    error_type = "guardrail_error"
+
+
 class AuthenticationError(GatewayError):
     status_code = 401
     error_type = "authentication_error"

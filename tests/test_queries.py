@@ -17,7 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from llm_gateway.auth import keys, queries
 from llm_gateway.cache import queries as caching
 from llm_gateway.cache.policy import CachePolicy
-from llm_gateway.db import cache_rules, metadata
+from llm_gateway.db import cache_rules, guardrail_rules, metadata
+from llm_gateway.guardrails import queries as guarding
+from llm_gateway.guardrails.policy import GuardrailPolicy
 from llm_gateway.limits.budget import Budgets
 from llm_gateway.limits.rate import RateLimits
 from llm_gateway.routing import queries as routing
@@ -195,3 +197,49 @@ async def test_the_schema_rejects_a_bad_cache_rule(
     with pytest.raises(IntegrityError):
         async with engine.begin() as conn:
             await conn.execute(insert(cache_rules).values(row | values))
+
+
+async def test_a_key_brings_its_apps_guardrail_rules_only(engine: AsyncEngine) -> None:
+    await queries.create_app(engine, "careerpilot")
+    draft = GuardrailPolicy(restore=False, injection="block", deny=("salary of", "competitor x"))
+    await guarding.set_policy(engine, "blog-writer", "draft", draft)
+    await guarding.set_policy(engine, "blog-writer", "parse", GuardrailPolicy(pii="off"))
+    await guarding.set_policy(engine, "careerpilot", "match", GuardrailPolicy(injection="off"))
+    await caching.set_policy(engine, "blog-writer", "faq", CachePolicy(ttl_s=60))
+    _, secret = await queries.create_key(engine, "blog-writer", "prod")
+    found = await queries.find_active_key(engine, keys.digest(secret))
+    assert found is not None
+    assert found.guardrails == {"draft": draft, "parse": GuardrailPolicy(pii="off")}
+    assert found.caching == {"faq": CachePolicy(ttl_s=60)}  # columns still line up
+    assert found.limits == RateLimits() and found.budgets == Budgets()
+
+
+async def test_setting_a_guardrail_rule_replaces_it_and_none_deletes_it(
+    engine: AsyncEngine,
+) -> None:
+    await guarding.set_policy(engine, "blog-writer", "draft", GuardrailPolicy(deny=("kill",)))
+    await guarding.set_policy(engine, "blog-writer", "draft", GuardrailPolicy(injection="block"))
+    expected = {"draft": GuardrailPolicy(injection="block")}
+    assert await guarding.list_policies(engine, "blog-writer") == expected
+    await guarding.set_policy(engine, "blog-writer", "draft", None)
+    assert await guarding.list_policies(engine, "blog-writer") == {}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"app_id": "nope"},  # no such app
+        {"feature": "Not.A.Slug"},
+        {"pii": "hash"},
+        {"injection": "warn"},
+        {"deny": ["x"] * 101},
+    ],
+)
+async def test_the_schema_rejects_a_bad_guardrail_rule(
+    engine: AsyncEngine, values: dict[str, object]
+) -> None:
+    row = {"app_id": "blog-writer", "feature": "draft", "pii": "mask", "restore": True}
+    row |= {"injection": "flag", "deny": []}
+    with pytest.raises(IntegrityError):
+        async with engine.begin() as conn:
+            await conn.execute(insert(guardrail_rules).values(row | values))

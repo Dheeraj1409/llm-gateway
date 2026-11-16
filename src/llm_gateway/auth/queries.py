@@ -12,15 +12,16 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from llm_gateway.auth import keys
 from llm_gateway.auth.keys import AppKey
 from llm_gateway.cache import queries as caching
-from llm_gateway.db import app_keys, apps, cache_rules, routing_rules
+from llm_gateway.db import app_keys, apps, cache_rules, guardrail_rules, routing_rules
+from llm_gateway.guardrails import queries as guarding
 from llm_gateway.limits.budget import Budgets, to_nano
 from llm_gateway.limits.rate import RateLimits
 from llm_gateway.routing import queries as routing
 
 _LIMITS = (apps.c.rpm_limit, apps.c.tpm_limit, apps.c.user_rpm_limit, apps.c.user_tpm_limit)
 _BUDGETS = (apps.c.daily_budget_usd, apps.c.monthly_budget_usd)
-# The app's routing and cache rules, each as one JSON array of rows (NULL if none), so the
-# lookup stays one round trip. SQLAlchemy correlates app_keys to the UPDATE's row.
+# The app's routing, cache and guardrail rules, each as one JSON array of rows (NULL if none),
+# so the lookup stays one round trip. SQLAlchemy correlates app_keys to the UPDATE's row.
 _RULES = (
     select(func.json_agg(func.json_build_array(*routing.COLUMNS), type_=JSON))
     .where(routing_rules.c.app_id == app_keys.c.app_id)
@@ -31,12 +32,18 @@ _CACHE_RULES = (
     .where(cache_rules.c.app_id == app_keys.c.app_id)
     .scalar_subquery()
 )
+_GUARDRAIL_RULES = (
+    select(func.json_agg(func.json_build_array(*guarding.COLUMNS), type_=JSON))
+    .where(guardrail_rules.c.app_id == app_keys.c.app_id)
+    .scalar_subquery()
+)
 
 
 async def find_active_key(engine: AsyncEngine, digest: bytes) -> AppKey | None:
-    """The key with this hash, unless revoked, with its app's limits, budgets, routing rules
-    and cache rules. Records the use in the same round trip. The key cache holds those too, so
-    a change reaches every gateway process within the cache TTL, like a revocation."""
+    """The key with this hash, unless revoked, with its app's limits, budgets, routing rules,
+    cache rules and guardrail rules. Records the use in the same round trip. The key cache holds
+    those too, so a change reaches every gateway process within the cache TTL, like a
+    revocation."""
     stmt = (
         update(app_keys)
         .where(
@@ -50,6 +57,7 @@ async def find_active_key(engine: AsyncEngine, digest: bytes) -> AppKey | None:
             app_keys.c.app_id,
             _RULES.label("rules"),
             _CACHE_RULES.label("cache_rules"),
+            _GUARDRAIL_RULES.label("guardrail_rules"),
             *_LIMITS,
             *_BUDGETS,
         )
@@ -61,10 +69,11 @@ async def find_active_key(engine: AsyncEngine, digest: bytes) -> AppKey | None:
     return AppKey(
         key_id=row.id,
         app_id=row.app_id,
-        limits=RateLimits(*row[4:8]),
-        budgets=_budgets(row[8:]),
+        limits=RateLimits(*row[5:9]),
+        budgets=_budgets(row[9:]),
         routing=routing.to_rules(row.rules or ()),
         caching=caching.to_policies(row.cache_rules or ()),
+        guardrails=guarding.to_policies(row.guardrail_rules or ()),
     )
 
 

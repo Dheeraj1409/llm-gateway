@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import UTC
 from functools import partial
 from typing import Any
@@ -43,6 +43,7 @@ from llm_gateway.schemas.chat import (
     Delta,
     FinishReason,
     ResponseMessage,
+    ToolCall,
     Usage,
 )
 from llm_gateway.schemas.embeddings import (
@@ -89,11 +90,13 @@ async def collect(stream: AsyncIterator[ChatCompletionChunk]) -> list[ChatComple
 class FakeProvider:
     """An in-memory adapter (chat and embeddings) for testing the pipeline without HTTP.
 
-    The stream is: role + "Hello", " there", the finish chunk, the usage chunk. Set `error`
-    to raise it before chunk number `fail_at` (0 = before the first), or `hang_at` to stall
-    there forever, like a slow provider. `failures[model]` decides that model's next calls,
-    one each, in order, before anything else: an error fails the call, None lets it through.
-    For retries and fallbacks."""
+    The answer is "Hello there"; streamed: role + "Hello", " there", the finish chunk, the usage
+    chunk. Set `pieces` to answer with other text, streamed in those pieces, and `tool_calls` to
+    add tool calls to a non-streamed answer. `requests` holds every request it was sent. Set
+    `error` to raise it before chunk number `fail_at` (0 = before the first), or `hang_at` to
+    stall there forever, like a slow provider. `failures[model]` decides that model's next
+    calls, one each, in order, before anything else: an error fails the call, None lets it
+    through. For retries and fallbacks."""
 
     name = "ollama"
 
@@ -105,6 +108,9 @@ class FakeProvider:
         self.models: list[str] = []
         self.stream_closed = False
         self.finish_reason: FinishReason = "stop"
+        self.pieces = ["Hello", " there"]
+        self.tool_calls: list[ToolCall] | None = None
+        self.requests: list[ChatCompletionRequest] = []
 
     async def aclose(self) -> None:
         pass
@@ -115,10 +121,11 @@ class FakeProvider:
             raise error
 
     async def chat(self, req: ChatCompletionRequest, model: str) -> ChatCompletion:
+        self.requests.append(req)
         self._called(model)
         if self.error is not None:
             raise self.error
-        message = ResponseMessage(content="Hello there")
+        message = ResponseMessage(content="".join(self.pieces), tool_calls=self.tool_calls)
         return ChatCompletion(
             id="upstream-id",
             created=0,
@@ -130,9 +137,10 @@ class FakeProvider:
     async def chat_stream(
         self, req: ChatCompletionRequest, model: str
     ) -> AsyncGenerator[ChatCompletionChunk]:
+        self.requests.append(req)
         self._called(model)
         try:
-            for i, chunk in enumerate(stream_chunks(model, self.finish_reason)):
+            for i, chunk in enumerate(stream_chunks(model, self.finish_reason, self.pieces)):
                 if self.error is not None and i == self.fail_at:
                     raise self.error
                 if i == self.hang_at:
@@ -155,14 +163,17 @@ class FakeProvider:
 USAGE = Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7)
 
 
-def stream_chunks(model: str, finish_reason: FinishReason = "stop") -> list[ChatCompletionChunk]:
+def stream_chunks(
+    model: str, finish_reason: FinishReason = "stop", pieces: Sequence[str] = ("Hello", " there")
+) -> list[ChatCompletionChunk]:
     def chunk(delta: Delta, finish: FinishReason | None = None) -> ChatCompletionChunk:
         choice = ChunkChoice(delta=delta, finish_reason=finish)
         return ChatCompletionChunk(id="upstream-id", created=0, model=model, choices=[choice])
 
+    first, *rest = pieces
     return [
-        chunk(Delta(role="assistant", content="Hello")),
-        chunk(Delta(content=" there")),
+        chunk(Delta(role="assistant", content=first)),
+        *(chunk(Delta(content=piece)) for piece in rest),
         chunk(Delta(), finish_reason),
         ChatCompletionChunk(id="upstream-id", created=0, model=model, choices=[], usage=USAGE),
     ]

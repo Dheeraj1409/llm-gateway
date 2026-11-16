@@ -3,17 +3,20 @@
 The steps don't share an interface: a cache hit skips the rest, retries wrap only the provider
 call, and output guardrails may call the provider again. So each step is an explicit call:
 
-    route -> cache lookup (pipeline/cache.py): a hit is the answer
+    input guardrails (pipeline/guardrails.py): scan, mask
+          -> route -> cache lookup (pipeline/cache.py): a hit is the answer
           -> budgets, rate limits (pipeline/admission.py)
           -> provider call (retries + fallback: pipeline/retry.py) -> settle -> cache store
+          -> restore the masked values in what goes to the client
 
-Routing comes first because it does no I/O and can refuse the request (unknown model, too
-long): such a request then spends none of the caller's quota and never touches Redis. It also
-gives the cache the concrete model to key on, and the budget check the price to reserve at.
+The guardrails come first so that nothing after them sees personal data, and a request they
+refuse costs nothing. Routing comes next because it does no I/O and can refuse the request
+(unknown model, too long): such a request then spends none of the caller's quota and never
+touches Redis. It also gives the cache the concrete model to key on, and the budget check the
+price to reserve at. The cache stores the model's answer as it came, placeholders included.
 
-The app key is already checked (api/auth.py) when these run. Later topics add, in order:
-input guardrails (12) before routing; output guardrails (13) after the provider call, before
-the cache store, so an answer they reject is never stored.
+The app key is already checked (api/auth.py) when these run. Output guardrails (Topic 13) go
+after the provider call, before the cache store, so an answer they reject is never stored.
 Each step records its time on ctx.timeline; the middleware logs the request and builds its
 metrics and trace once the response is sent.
 """
@@ -29,11 +32,14 @@ from pydantic_core import to_json
 
 from llm_gateway.cache.entry import Entry
 from llm_gateway.errors import from_upstream
+from llm_gateway.guardrails import pii
 from llm_gateway.limits import tokens
 from llm_gateway.observability.timeline import Timeline
+from llm_gateway.pipeline import guardrails
 from llm_gateway.pipeline.admission import Admission, Ticket
 from llm_gateway.pipeline.cache import Cache, Lookup
 from llm_gateway.pipeline.context import RequestContext
+from llm_gateway.pipeline.guardrails import ChunkRestorer
 from llm_gateway.pipeline.retry import with_fallback
 from llm_gateway.providers.base import UpstreamError
 from llm_gateway.routing.circuit import Permit
@@ -59,11 +65,26 @@ async def complete(
     admission: Admission,
     cache: Cache,
 ) -> ChatCompletion:
+    checked = guardrails.check(ctx, req)
+    req = checked.req
     plan = _route(ctx, req, router)
     lookup = await cache.lookup(ctx, req, plan.routes[0].model.id)
     if lookup.hit is not None:
         admission.record_cache_hit(ctx, lookup.hit)
-        return _cached_completion(ctx, lookup.hit)
+        reply = _cached_completion(ctx, lookup.hit)
+    else:
+        reply = await _call(ctx, req, plan, admission, cache, lookup)
+    return reply if checked.values is None else guardrails.restore(reply, checked.values)
+
+
+async def _call(
+    ctx: RequestContext,
+    req: ChatCompletionRequest,
+    plan: ChatPlan,
+    admission: Admission,
+    cache: Cache,
+    lookup: Lookup,
+) -> ChatCompletion:
     ticket = await admission.admit(ctx, plan.routes[0].model.price, tokens.output_cap(req))
     try:
         reply = await with_fallback(ctx, plan.routes, partial(_complete, ctx, req))
@@ -106,18 +127,24 @@ async def open_stream(
     """Returns once the first chunk has arrived. Starlette sends 200 and the headers before it
     reads the body, so this wait is what lets a failure up to the first chunk still be an
     ordinary HTTP error, and lets it be retried or fall back."""
+    checked = guardrails.check(ctx, req)
+    req = checked.req
     plan = _route(ctx, req, router)
     lookup = await cache.lookup(ctx, req, plan.routes[0].model.id)
     if lookup.hit is not None:
         admission.record_cache_hit(ctx, lookup.hit)
-        return _replay(ctx, req, lookup.hit)
+        content = lookup.hit.content
+        if checked.values is not None:
+            content = pii.restore(content, checked.values)
+        return _replay(ctx, req, lookup.hit, content)
     ticket = await admission.admit(ctx, plan.routes[0].model.price, tokens.output_cap(req))
     try:
         started = await with_fallback(ctx, plan.routes, partial(_first_chunk, ctx, req))
     except BaseException:
         ticket.settle(ctx, generated=False)
         raise
-    return _relay(ctx, req, started, ticket, _Store(cache, lookup))
+    restorer = None if checked.values is None else ChunkRestorer(checked.values)
+    return _relay(ctx, req, started, ticket, _Store(cache, lookup), restorer)
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +191,7 @@ async def _relay(
     started: _Started,
     ticket: Ticket,
     store: _Store,
+    restorer: ChunkRestorer | None,
 ) -> AsyncGenerator[bytes]:
     """SSE events for the client. [DONE] goes out only after a complete answer. A failure
     after the first byte can't change the 200, so it goes out as an error event in our
@@ -175,10 +203,10 @@ async def _relay(
     circuit, last = started.route.circuit, DONE
     try:
         async with aclosing(started.chunks) as chunks:
-            if event := _event(ctx, started.first, send_usage):
+            if event := _event(ctx, started.first, send_usage, restorer):
                 yield event
             async for chunk in chunks:
-                if event := _event(ctx, chunk, send_usage):
+                if event := _event(ctx, chunk, send_usage, restorer):
                     yield event
         ctx.outcome = "ok"
         circuit.succeeded(started.permit)
@@ -197,9 +225,15 @@ async def _relay(
     yield last
 
 
-def _event(ctx: RequestContext, chunk: ChatCompletionChunk, send_usage: bool) -> bytes | None:
+def _event(
+    ctx: RequestContext,
+    chunk: ChatCompletionChunk,
+    send_usage: bool,
+    restorer: ChunkRestorer | None,
+) -> bytes | None:
     """The chunk as an SSE event, or None to drop it. Adapters always ask for usage (limits and
-    budgets need it); the client gets the usage chunk only if it asked, as with OpenAI."""
+    budgets need it); the client gets the usage chunk only if it asked, as with OpenAI. ctx
+    records the model's text as it came; the client gets it restored."""
     chunk.id = ctx.completion_id
     if chunk.usage is not None:
         ctx.prompt_tokens = chunk.usage.prompt_tokens
@@ -212,6 +246,8 @@ def _event(ctx: RequestContext, chunk: ChatCompletionChunk, send_usage: bool) ->
         ctx.output_text.append(choice.delta.content)
     if choice.finish_reason is not None:
         ctx.finish_reason = choice.finish_reason
+    if restorer is not None:
+        restorer(choice)
     return _sse(chunk)
 
 
@@ -236,10 +272,10 @@ def _cached_completion(ctx: RequestContext, entry: Entry) -> ChatCompletion:
 
 
 async def _replay(
-    ctx: RequestContext, req: ChatCompletionRequest, entry: Entry
+    ctx: RequestContext, req: ChatCompletionRequest, entry: Entry, content: str
 ) -> AsyncGenerator[bytes]:
-    """The stored answer as a stream: all of it in the first chunk, as nothing is gained by
-    holding any back."""
+    """The stored answer (`content`: restored for this request) as a stream: all of it in the
+    first chunk, as nothing is gained by holding any back."""
     created = int(time.time())
 
     def chunk(choices: list[ChunkChoice], usage: Usage | None = None) -> bytes:
@@ -253,7 +289,7 @@ async def _replay(
             )
         )
 
-    yield chunk([ChunkChoice(delta=Delta(role="assistant", content=entry.content))])
+    yield chunk([ChunkChoice(delta=Delta(role="assistant", content=content))])
     yield chunk([ChunkChoice(delta=Delta(), finish_reason="stop")])
     if req.stream_options is not None and req.stream_options.include_usage:
         yield chunk([], _usage(entry))

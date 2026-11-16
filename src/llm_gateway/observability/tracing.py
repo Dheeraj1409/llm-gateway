@@ -7,7 +7,8 @@ which Langfuse reads as a generation. Usage and finish reason go on the last cal
 The `langfuse.*` attributes are for what the conventions don't cover; Langfuse wants
 trace-level ones (user, metadata) on every span.
 
-Prompts and completions are not exported: PII masking (Topic 12) has to run first.
+Prompts and completions are not exported yet. The pipeline masks personal data in requests
+(pipeline/guardrails.py); exporting the masked text waits for the output checks (Topic 13).
 
 Export never slows a request: the BatchSpanProcessor queues spans and a background thread
 sends them. If the backend is down, the queue fills and new spans are dropped.
@@ -112,6 +113,12 @@ def _root_attributes(x: Exchange) -> dict[str, Any]:
     if x.error is not None:
         attributes["error.type"] = x.error.code or x.error.type
     if (ctx := x.ctx) is not None:
+        if ctx.pii_masked:
+            attributes["gateway.pii_masked"] = sum(ctx.pii_masked.values())
+        if ctx.injection is not None:
+            attributes["gateway.injection"] = ctx.injection
+        if ctx.denied is not None:
+            attributes["gateway.denied"] = ctx.denied
         if ctx.budget is not None:
             attributes["gateway.budget"] = ctx.budget
         if ctx.rate_limit is not None:

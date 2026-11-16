@@ -2,7 +2,9 @@
 `alembic check` fails if the two drift apart."""
 
 from sqlalchemy import (
+    ARRAY,
     BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     Date,
@@ -24,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from llm_gateway.cache.policy import MAX_TTL_S
 from llm_gateway.config import Settings
+from llm_gateway.guardrails.policy import MAX_DENY_PHRASES
 
 # Constraint names are fixed, so a migration can always name the constraint it changes.
 metadata = MetaData(
@@ -136,6 +139,24 @@ cache_rules = Table(
     CheckConstraint("similarity > 0 AND similarity <= 1", name="similarity_range"),
     CheckConstraint("mode <> 'semantic' OR similarity IS NOT NULL", name="semantic_threshold"),
     CheckConstraint(f"ttl_s BETWEEN 1 AND {MAX_TTL_S}", name="ttl_range"),
+)
+
+# The admin's input guardrails for one feature of an app (guardrails/policy.py), read with the
+# app's keys.
+guardrail_rules = Table(
+    "guardrail_rules",
+    metadata,
+    Column("app_id", Text, ForeignKey("apps.id"), primary_key=True),
+    Column("feature", Text, primary_key=True),
+    Column("pii", Text, nullable=False),  # mask, off
+    Column("restore", Boolean, nullable=False),
+    Column("injection", Text, nullable=False),  # off, flag, block
+    Column("deny", ARRAY(Text), nullable=False, server_default=text("'{}'")),  # normalized
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint(f"feature ~ '{FEATURE}'", name="feature_is_slug"),
+    CheckConstraint("pii IN ('mask', 'off')", name="pii_known"),
+    CheckConstraint("injection IN ('off', 'flag', 'block')", name="injection_known"),
+    CheckConstraint(f"cardinality(deny) <= {MAX_DENY_PHRASES}", name="deny_limit"),
 )
 
 

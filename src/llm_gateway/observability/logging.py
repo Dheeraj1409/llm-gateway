@@ -56,6 +56,12 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
             "user_id": ctx.user_id,
             "feature": ctx.feature,
         }
+        if ctx.pii_masked:
+            fields["pii_masked"] = ctx.pii_masked
+        if ctx.injection is not None:
+            fields["injection"] = ctx.injection
+        if ctx.denied is not None:
+            fields["denied"] = ctx.denied
         if ctx.budget is not None:
             fields["budget"] = ctx.budget
         if ctx.rate_limit is not None:

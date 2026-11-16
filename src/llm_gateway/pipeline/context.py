@@ -6,6 +6,7 @@ from llm_gateway.cache.policy import DEFAULT_POLICY, CachePolicy
 from llm_gateway.cache.policy import Option as CacheOption
 from llm_gateway.cache.policy import Result as CacheResult
 from llm_gateway.cache.policy import Semantic as CacheSemantic
+from llm_gateway.guardrails.policy import DEFAULT_GUARDRAILS, GuardrailPolicy
 from llm_gateway.limits.budget import Budgets, BudgetStatus
 from llm_gateway.limits.rate import LimitName, RateLimits, Status
 from llm_gateway.observability.timeline import LLM_STEP, Timeline
@@ -35,6 +36,12 @@ class RequestContext:
     rule: RoutingRule | None = None  # the app's rule for this feature, cached with its key
     cache_policy: CachePolicy = DEFAULT_POLICY  # the feature's, cached with the app's key
     cache_option: CacheOption = "auto"  # the request's gateway.cache
+    guardrails: GuardrailPolicy = DEFAULT_GUARDRAILS  # the feature's, cached with the app's key
+
+    # Input guardrails (pipeline/guardrails.py). Never the values themselves: this is logged.
+    pii_masked: dict[str, int] = field(default_factory=dict[str, int])  # values masked, by type
+    injection: str | None = None  # the kind of prompt-injection sign found in the new turn
+    denied: str | None = None  # the feature's deny phrase found, which refused the request
 
     prompt_estimate: int = 0  # our count before the call (limits/tokens.py): routing, limits
     route: RouteSource | None = None  # set once routed: whether the rule or the request chose
@@ -67,6 +74,11 @@ class RequestContext:
     output_chars: int = 0  # streamed so far: the output estimate if no usage chunk arrives
     output_text: list[str] = field(default_factory=list[str])  # streamed content, in pieces
     cost: int | None = None  # nano-dollars charged; set once the request has settled
+
+    @property
+    def flagged(self) -> bool:
+        """A prompt injection was found, and the request went through."""
+        return self.injection is not None and self.guardrails.injection == "flag"
 
     @property
     def completion_id(self) -> str:

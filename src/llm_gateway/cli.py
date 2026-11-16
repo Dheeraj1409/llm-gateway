@@ -11,6 +11,9 @@
     gateway-admin cache blog-writer [faq] [--mode off|exact|semantic] [--scope user|app]
                                     [--similarity 0.95] [--ttl 3600] [--reset]
     gateway-admin purge-cache blog-writer [faq]
+    gateway-admin guardrails blog-writer [draft] [--pii mask|off] [--restore on|off]
+                                         [--injection off|flag|block]
+                                         [--deny "salary of" --deny ...] [--no-deny] [--reset]
     gateway-admin fetch-embedder
 
 `limits` shows the app's rate limits and changes the ones given; "none" removes a limit.
@@ -20,6 +23,8 @@ the requests name; --experiment sends --percent of the feature's users to anothe
 (--percent alone ramps an experiment up or down).
 `cache` shows the app's cache rules and changes the feature's (cache/policy.py); --reset puts it
 back to the default. `purge-cache` deletes the app's cached answers, or one feature's, at once.
+`guardrails` shows the app's guardrail rules and changes the feature's (guardrails/policy.py);
+each --deny adds a phrase to the feature's list, --no-deny empties it first.
 `fetch-embedder` downloads the semantic cache's model to CACHE_EMBEDDER_DIR.
 
 Rotating a key without downtime: create a second key, deploy the app with it, wait until
@@ -47,6 +52,14 @@ from llm_gateway.cache.policy import DEFAULT_POLICY, MAX_TTL_S, CachePolicy
 from llm_gateway.cache.store import CacheStore
 from llm_gateway.config import get_settings
 from llm_gateway.db import make_engine
+from llm_gateway.guardrails import queries as guarding
+from llm_gateway.guardrails.policy import (
+    DEFAULT_GUARDRAILS,
+    MAX_DENY_PHRASES,
+    MAX_PHRASE_CHARS,
+    GuardrailPolicy,
+)
+from llm_gateway.guardrails.scan import normalize_phrase
 from llm_gateway.limits import ledger
 from llm_gateway.limits.budget import periods, usd
 from llm_gateway.routing import queries as routing
@@ -98,6 +111,15 @@ def _parser() -> argparse.ArgumentParser:
     purge = commands.add_parser("purge-cache", help="delete cached answers now")
     purge.add_argument("app_id")
     purge.add_argument("feature", nargs="?")
+    guard = commands.add_parser("guardrails", help="what each feature checks in its requests")
+    guard.add_argument("app_id")
+    guard.add_argument("feature", nargs="?")
+    guard.add_argument("--pii", choices=("mask", "off"), default=_UNCHANGED)
+    guard.add_argument("--restore", choices=("on", "off"), default=_UNCHANGED)
+    guard.add_argument("--injection", choices=("off", "flag", "block"), default=_UNCHANGED)
+    guard.add_argument("--deny", type=_phrase, action="append", help="a phrase to refuse")
+    guard.add_argument("--no-deny", action="store_true", help="empty the deny list")
+    guard.add_argument("--reset", action="store_true", help="back to the default")
     commands.add_parser("fetch-embedder", help="download the semantic cache's model")
     return parser
 
@@ -150,6 +172,13 @@ def _ttl(value: str) -> int:
     if not value.isdigit() or not 1 <= int(value) <= MAX_TTL_S:
         raise argparse.ArgumentTypeError(f"seconds, from 1 to {MAX_TTL_S}")
     return int(value)
+
+
+def _phrase(value: str) -> str:
+    phrase = normalize_phrase(value)
+    if not 0 < len(phrase) <= MAX_PHRASE_CHARS:
+        raise argparse.ArgumentTypeError(f"1 to {MAX_PHRASE_CHARS} characters")
+    return phrase
 
 
 def _percent(value: str) -> int:
@@ -210,6 +239,8 @@ async def _command(engine: AsyncEngine, args: argparse.Namespace) -> int:
             return await _cache(engine, args)
         case "purge-cache":
             return await _purge(args)
+        case "guardrails":
+            return await _guardrails(engine, args)
         case _:
             raise AssertionError(args.command)
     return 0
@@ -333,6 +364,58 @@ def _describe_cache(feature: str, policy: CachePolicy) -> str:
         text += f", per {policy.scope}, ttl {policy.ttl_s} s"
     if policy.similarity is not None:
         text += f", similarity >= {policy.similarity:g}"
+    return text
+
+
+_GUARDRAIL_FLAGS = ("pii", "restore", "injection")
+
+
+async def _guardrails(engine: AsyncEngine, args: argparse.Namespace) -> int:
+    policies = await guarding.list_policies(engine, args.app_id)
+    changes = {f: v for f in _GUARDRAIL_FLAGS if (v := getattr(args, f)) is not _UNCHANGED}
+    changing = bool(changes or args.deny or args.no_deny)
+    if args.feature is None:
+        if changing or args.reset:
+            print("error: name the feature to change", file=sys.stderr)
+            return 1
+        for feature, policy in policies.items():
+            print(_describe_guardrails(feature, policy))
+        print(f"other features: {_describe_guardrails('', DEFAULT_GUARDRAILS).strip()}")
+        return 0
+    if args.reset and changing:
+        print("error: --reset takes no other changes", file=sys.stderr)
+        return 1
+    if args.reset:
+        await guarding.set_policy(engine, args.app_id, args.feature, None)
+        policies.pop(args.feature, None)
+    elif changing:
+        old = policies.get(args.feature, DEFAULT_GUARDRAILS)
+        deny = () if args.no_deny else old.deny
+        deny += tuple(p for p in dict.fromkeys(args.deny or ()) if p not in deny)
+        try:
+            policy = GuardrailPolicy(
+                _changed_value(changes.get("pii", _UNCHANGED), old.pii),
+                old.restore if "restore" not in changes else changes["restore"] == "on",
+                _changed_value(changes.get("injection", _UNCHANGED), old.injection),
+                deny,
+            )
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        await guarding.set_policy(engine, args.app_id, args.feature, policy)
+        policies[args.feature] = policy
+    if args.reset or changing:
+        print(f"gateway processes apply the change within {get_settings().auth_cache_ttl_s:g} s")
+    print(_describe_guardrails(args.feature, policies.get(args.feature, DEFAULT_GUARDRAILS)))
+    return 0
+
+
+def _describe_guardrails(feature: str, policy: GuardrailPolicy) -> str:
+    restore = ", restore" if policy.restore else ", no restore"
+    text = f"{feature:<16} pii {policy.pii}{restore if policy.pii == 'mask' else ''}"
+    text += f", injection {policy.injection}"
+    if policy.deny:
+        text += f", deny ({len(policy.deny)}/{MAX_DENY_PHRASES}): " + "; ".join(policy.deny)
     return text
 
 

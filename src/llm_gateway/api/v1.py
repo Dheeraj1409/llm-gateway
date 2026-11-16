@@ -1,7 +1,9 @@
 """The OpenAI-compatible routes. FastAPI validates the body; the pipeline does the rest.
 
 Chat responses say what the cache did in `x-gateway-cache` (cache/policy.py Result: exact_hit,
-miss, temperature, ...), and a cached answer's age in seconds in `Age`, as HTTP caches do.
+miss, temperature, ...), and a cached answer's age in seconds in `Age`, as HTTP caches do. A
+request the input guardrails flagged but let through says so in `x-gateway-flagged`
+(prompt_injection), so the app can act on it, e.g. by not running the model's tool calls.
 """
 
 import time
@@ -34,9 +36,9 @@ async def chat_completions(
     state = request.app.state
     if body.stream:
         events = await chat.open_stream(ctx, body, state.router, state.admission, state.cache)
-        return EventStreamResponse(events, _cache_headers(ctx))
+        return EventStreamResponse(events, _headers(ctx))
     reply = await chat.complete(ctx, body, state.router, state.admission, state.cache)
-    return _json(reply, _cache_headers(ctx))
+    return _json(reply, _headers(ctx))
 
 
 @router.post("/embeddings", response_model=EmbeddingResponse)
@@ -89,14 +91,18 @@ def _context(
     )
     if (policy := caller.caching.get(gateway.feature)) is not None:
         ctx.cache_policy = policy
+    if (guardrails := caller.guardrails.get(gateway.feature)) is not None:
+        ctx.guardrails = guardrails
     request.state.ctx = ctx  # read back by the middleware when the request ends
     return ctx
 
 
-def _cache_headers(ctx: RequestContext) -> dict[str, str]:
-    if ctx.cache is None:
-        return {}
-    headers = {"x-gateway-cache": ctx.cache}
+def _headers(ctx: RequestContext) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if ctx.flagged:
+        headers["x-gateway-flagged"] = "prompt_injection"
+    if ctx.cache is not None:
+        headers["x-gateway-cache"] = ctx.cache
     if ctx.cache_hit is not None:
         headers["age"] = str(max(0, int(time.time()) - ctx.cache_hit.created))
     return headers

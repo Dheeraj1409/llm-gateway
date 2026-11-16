@@ -23,6 +23,7 @@ from llm_gateway.routing.catalog import NANO_PER_USD
 
 if TYPE_CHECKING:
     from llm_gateway.observability.exchange import Exchange
+    from llm_gateway.pipeline.context import RequestContext
 
 log = structlog.get_logger()
 router = APIRouter(include_in_schema=False)
@@ -104,6 +105,19 @@ OVERHEAD = Histogram(
     buckets=(0.001, 0.0025, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.1, 0.25),
 )
 
+PII_MASKED = Counter(
+    "gateway_pii_masked",
+    "Personal data masked in chat requests, by type (email, phone, aadhaar, pan): each distinct "
+    "value once per request, so a value in a conversation's history counts again on each turn.",
+    ["app", "feature", "type"],
+)
+GUARDRAIL = Counter(
+    "gateway_guardrail_input",
+    "Chat requests an input check matched, by check (prompt_injection, disallowed) and action "
+    "(flagged: let through; blocked: refused). The flag rate per feature is what to look at "
+    "before switching a feature from flag to block.",
+    ["app", "feature", "check", "action"],
+)
 CACHE = Counter(
     "gateway_cache_requests",
     "Chat requests by what the cache did: exact_hit, semantic_hit, miss, unavailable, or why "
@@ -135,6 +149,8 @@ def record(x: "Exchange") -> None:
         RATE_LIMIT.labels(x.ctx.app_id, x.ctx.rate_limit).inc()
     if x.ctx is not None and x.ctx.budget is not None:
         BUDGET.labels(x.ctx.app_id, x.ctx.budget).inc()
+    if x.ctx is not None:
+        _record_guardrails(x.ctx)
     if x.ctx is not None and x.ctx.cache is not None:
         _record_cache(x)
 
@@ -164,6 +180,19 @@ def record(x: "Exchange") -> None:
     )
     if ctx.stream and (ttft := t.ttft_ns()) is not None:
         TTFT.labels(provider, model).observe(ttft / 1e9)
+
+
+def _record_guardrails(ctx: "RequestContext") -> None:
+    if not (ctx.pii_masked or ctx.injection or ctx.denied):
+        return
+    feature = feature_label(ctx.app_id, ctx.feature)
+    for kind, count in ctx.pii_masked.items():
+        PII_MASKED.labels(ctx.app_id, feature, kind).inc(count)
+    if ctx.injection is not None:
+        action = "flagged" if ctx.flagged else "blocked"
+        GUARDRAIL.labels(ctx.app_id, feature, "prompt_injection", action).inc()
+    if ctx.denied is not None:
+        GUARDRAIL.labels(ctx.app_id, feature, "disallowed", "blocked").inc()
 
 
 def _record_cache(x: "Exchange") -> None:
