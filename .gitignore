@@ -13,3 +13,4 @@ wheels/
 .env
 notes/
 models/
+loadtest/key.txt
