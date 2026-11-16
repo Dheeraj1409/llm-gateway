@@ -41,9 +41,9 @@ _GUARDRAIL_RULES = (
 
 async def find_active_key(engine: AsyncEngine, digest: bytes) -> AppKey | None:
     """The key with this hash, unless revoked, with its app's limits, budgets, routing rules,
-    cache rules and guardrail rules. Records the use in the same round trip. The key cache holds
-    those too, so a change reaches every gateway process within the cache TTL, like a
-    revocation."""
+    cache rules, guardrail rules and request log setting. Records the use in the same round
+    trip. The key cache holds those too, so a change reaches every gateway process within the
+    cache TTL, like a revocation."""
     stmt = (
         update(app_keys)
         .where(
@@ -60,6 +60,7 @@ async def find_active_key(engine: AsyncEngine, digest: bytes) -> AppKey | None:
             _GUARDRAIL_RULES.label("guardrail_rules"),
             *_LIMITS,
             *_BUDGETS,
+            apps.c.log_days,
         )
     )
     async with engine.begin() as conn:
@@ -70,10 +71,11 @@ async def find_active_key(engine: AsyncEngine, digest: bytes) -> AppKey | None:
         key_id=row.id,
         app_id=row.app_id,
         limits=RateLimits(*row[5:9]),
-        budgets=_budgets(row[9:]),
+        budgets=_budgets(row[9:11]),
         routing=routing.to_rules(row.rules or ()),
         caching=caching.to_policies(row.cache_rules or ()),
         guardrails=guarding.to_policies(row.guardrail_rules or ()),
+        log_days=row.log_days,
     )
 
 

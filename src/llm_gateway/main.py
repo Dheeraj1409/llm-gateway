@@ -27,6 +27,7 @@ from llm_gateway.limits.rate import RateLimiter
 from llm_gateway.observability import metrics
 from llm_gateway.observability.logging import setup_logging
 from llm_gateway.observability.middleware import ObservabilityMiddleware
+from llm_gateway.observability.request_log import RequestLog
 from llm_gateway.observability.tracing import setup_tracing
 from llm_gateway.pipeline.admission import Admission
 from llm_gateway.pipeline.cache import Cache
@@ -61,8 +62,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     app.state.providers = build_providers(settings)
     app.state.circuits = Circuits(app.state.redis, timeout_s=settings.redis_timeout_s)
     app.state.router = Router(build_catalog(settings), app.state.providers, app.state.circuits)
+    app.state.request_log = RequestLog(app.state.db)
     app.state.circuits.start()
     app.state.ledger.start()
+    app.state.request_log.start()
     app.state.keys = KeyStore(
         partial(find_active_key, app.state.db),
         ttl_s=settings.auth_cache_ttl_s,
@@ -82,6 +85,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await app.state.keys.drain()
         await app.state.admission.drain()
         await app.state.ledger.aclose()  # after the settlements, which record into it
+        await app.state.request_log.aclose()
         await app.state.cache.drain()
         if embedder is not None:
             embedder.close()

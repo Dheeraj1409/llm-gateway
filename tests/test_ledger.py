@@ -117,3 +117,19 @@ async def test_cache_hits_add_up_apart_from_the_requests(engine: AsyncEngine) ->
         assert (await conn.execute(stmt)).one() == (1, 420, 2, 840)
     day, _ = periods(datetime(2026, 11, 16, 9, tzinfo=UTC))
     assert await ledger.spent(engine, "blog-writer", (day,)) == [420]  # hits cost nothing
+
+
+@needs_postgres
+async def test_replays_count_in_reports_but_not_against_budgets(engine: AsyncEngine) -> None:
+    usage = UsageLedger(engine)
+    usage.record(key(), 5, 2, 400)
+    usage.record(key(feature=ledger.REPLAY_FEATURE), 5, 2, 90)
+    usage.record((NOV_16, "careerpilot", "match", "ollama", "llama3.2"), 1, 1, 7)
+    await usage.flush()
+    current = periods(datetime(2026, 11, 16, 12, tzinfo=UTC))
+    assert await ledger.spent(engine, "blog-writer", current) == [400, 400]
+    assert await ledger.spent_by_app(engine, current) == {
+        "blog-writer": [400, 400],
+        "careerpilot": [7, 7],
+    }
+    assert sum(r[3] for r in (await rows(engine)).values()) == 497  # the ledger has them all

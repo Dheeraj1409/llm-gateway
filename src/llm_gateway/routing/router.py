@@ -109,6 +109,10 @@ class Router:
             raise _unfit(target, candidates, need)
         return ChatPlan(routes, source, arm)
 
+    def chat_names(self) -> list[str]:
+        """What a chat request can name in this deployment: tiers and models with a provider."""
+        return sorted(name for name, routes in self._chat.items() if routes)
+
     def embedding(self, model: str) -> EmbeddingRoute:
         route = self._embedding.get(model)
         if route is None:

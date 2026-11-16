@@ -13,6 +13,10 @@ twice when retried. That's acceptable for cost accounting; billing would need id
 
 Days are in BUDGET_TIMEZONE, like the budget periods: a request counts on the day it was
 admitted. Changing the timezone leaves the days already written in the old one.
+
+Requests the admin replays against another model (admin/replay.py) are written under the app,
+as feature REPLAY_FEATURE, so reports show what evaluating the app cost. They don't count
+against the app's budgets: an admin's replays must not stop the app's own traffic.
 """
 
 import asyncio
@@ -22,7 +26,7 @@ from datetime import date
 from typing import Any
 
 import structlog
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -33,6 +37,7 @@ log = structlog.get_logger()
 
 FLUSH_EVERY_S = 1.0
 WRITE_TIMEOUT_S = 5.0
+REPLAY_FEATURE = "_replay"  # no client can send it: features start with a letter or digit
 
 UsageKey = tuple[date, str, str, str, str]  # day, app_id, feature, provider, model
 _KEY_COLUMNS: tuple[str, ...] = ("day", "app_id", "feature", "provider", "model")
@@ -137,18 +142,35 @@ def _add(totals: dict[UsageKey, list[int]], key: UsageKey, amounts: Sequence[int
 
 
 async def spent(engine: AsyncEngine, app_id: str, periods: Sequence[Period]) -> list[int]:
-    """The app's recorded spend in each period, in nano-dollars. What the budget counters are
-    seeded with."""
-    c = usage_daily.c
-    sums = [
-        func.coalesce(func.sum(c.cost_nano_usd).filter(c.day >= p.start, c.day < p.end), 0)
-        for p in periods
-    ]
-    stmt = select(*sums).where(
-        c.app_id == app_id,
-        c.day >= min(p.start for p in periods),
-        c.day < max(p.end for p in periods),
-    )
+    """The app's spend against its budgets in each period, in nano-dollars: what the budget
+    counters are seeded with."""
+    stmt = select(*_sums(periods)).where(usage_daily.c.app_id == app_id, *_budgeted(periods))
     async with engine.connect() as conn:
         row = (await conn.execute(stmt)).one()
     return [int(amount) for amount in row]
+
+
+async def spent_by_app(engine: AsyncEngine, periods: Sequence[Period]) -> dict[str, list[int]]:
+    """spent() for every app with spend in the periods."""
+    c = usage_daily.c
+    stmt = select(c.app_id, *_sums(periods)).where(*_budgeted(periods)).group_by(c.app_id)
+    async with engine.connect() as conn:
+        rows = (await conn.execute(stmt)).all()
+    return {row[0]: [int(amount) for amount in row[1:]] for row in rows}
+
+
+def _sums(periods: Sequence[Period]) -> list[ColumnElement[Any]]:
+    c = usage_daily.c
+    return [
+        func.coalesce(func.sum(c.cost_nano_usd).filter(c.day >= p.start, c.day < p.end), 0)
+        for p in periods
+    ]
+
+
+def _budgeted(periods: Sequence[Period]) -> list[ColumnElement[bool]]:
+    c = usage_daily.c
+    return [
+        c.day >= min(p.start for p in periods),
+        c.day < max(p.end for p in periods),
+        c.feature != REPLAY_FEATURE,
+    ]

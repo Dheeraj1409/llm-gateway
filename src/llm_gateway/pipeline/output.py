@@ -33,8 +33,10 @@ from llm_gateway.schemas.chat import (
     ChatCompletion,
     ChatCompletionRequest,
     ChunkChoice,
+    FunctionCall,
     FunctionCallDelta,
     Message,
+    ToolCall,
     ToolCallDelta,
     UserMessage,
 )
@@ -127,7 +129,7 @@ class StreamGuard:
     call finish() once the stream has ended, however it ended. `blocked` is set on the chunk a
     leak stopped the stream at: its last."""
 
-    __slots__ = ("_args", "_checks", "_leaks", "_restorer", "blocked")
+    __slots__ = ("_calls", "_checks", "_leaks", "_restorer", "blocked")
 
     def __init__(self, ctx: RequestContext, checks: Checks, restorer: ChunkRestorer | None) -> None:
         self._checks = checks
@@ -135,14 +137,18 @@ class StreamGuard:
         self._leaks = None
         if checks.leaks in ("redact", "block"):
             self._leaks = _LeakFilter(checks.known, Tally(ctx.leaks), block=checks.leaks == "block")
-        self._args: dict[int, list[str]] = {}  # tool calls' arguments as they came, by index
+        self._calls: dict[int, _Call] = {}  # tool calls as they came, by index
         self.blocked = False
 
     def __call__(self, ctx: RequestContext, choice: ChunkChoice) -> None:
         """Changes the choice in place to what the client gets."""
-        for call in choice.delta.tool_calls or ():
-            if call.function is not None and call.function.arguments:
-                self._args.setdefault(call.index, []).append(call.function.arguments)
+        for delta in choice.delta.tool_calls or ():
+            call = self._calls.setdefault(delta.index, _Call())
+            call.id = call.id or delta.id
+            if (function := delta.function) is not None:
+                call.name = call.name or function.name
+                if function.arguments:
+                    call.arguments.append(function.arguments)
         if self._leaks is not None:
             self._leaks(choice)
             if self._leaks.blocked:
@@ -157,12 +163,34 @@ class StreamGuard:
         checks, answer = self._checks, "".join(ctx.output_text)
         if checks.leaks == "flag":
             tally = Tally(ctx.leaks)
-            for text in (answer, *("".join(pieces) for pieces in self._args.values())):
+            for text in (answer, *("".join(c.arguments) for c in self._calls.values())):
                 tally.add(text, leaks.find(text, checks.known))
         if checks.format is None or ctx.outcome != "ok" or ctx.finish_reason != "stop":
             return
-        if not self._args and (problem := checks.format.check(answer)):
+        if not self._calls and (problem := checks.format.check(answer)):
             ctx.format_error = problem.kind
+
+    def tool_calls(self) -> list[ToolCall] | None:
+        """The stream's tool calls as the model wrote them, joined up; None if there were none."""
+        if not self._calls:
+            return None
+        return [
+            ToolCall(
+                id=call.id or "",
+                type="function",
+                function=FunctionCall(name=call.name or "", arguments="".join(call.arguments)),
+            )
+            for _, call in sorted(self._calls.items())
+        ]
+
+
+class _Call:
+    __slots__ = ("arguments", "id", "name")
+
+    def __init__(self) -> None:
+        self.id: str | None = None
+        self.name: str | None = None
+        self.arguments: list[str] = []
 
 
 class _LeakFilter:

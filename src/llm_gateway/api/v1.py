@@ -90,6 +90,7 @@ def _context(
         budgets=caller.budgets,
         rule=caller.routing.get(gateway.feature),
         cache_option=gateway.cache,
+        log_days=caller.log_days,
     )
     if (policy := caller.caching.get(gateway.feature)) is not None:
         ctx.cache_policy = policy

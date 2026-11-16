@@ -14,7 +14,7 @@ from llm_gateway.observability.timeline import LLM_STEP, Timeline
 from llm_gateway.providers.base import UpstreamError, UpstreamErrorKind
 from llm_gateway.routing.catalog import ChatModel, EmbeddingModel, Price
 from llm_gateway.routing.rules import Arm, RouteSource, RoutingRule
-from llm_gateway.schemas.chat import FinishReason
+from llm_gateway.schemas.chat import ChatCompletionRequest, FinishReason, ResponseMessage
 
 Outcome = Literal["ok", "error", "interrupted"]
 # fixed: the second answer is the JSON asked for. unfixed: it isn't either. failed: the second
@@ -42,6 +42,7 @@ class RequestContext:
     cache_policy: CachePolicy = DEFAULT_POLICY  # the feature's, cached with the app's key
     cache_option: CacheOption = "auto"  # the request's gateway.cache
     guardrails: GuardrailPolicy = DEFAULT_GUARDRAILS  # the feature's, cached with the app's key
+    log_days: int | None = None  # the app's: None if request_log doesn't keep its requests
 
     # Input guardrails (pipeline/guardrails.py). Never the values themselves: this is logged.
     pii_masked: dict[str, int] = field(default_factory=dict[str, int])  # values masked, by type
@@ -79,6 +80,12 @@ class RequestContext:
     output_chars: int = 0  # streamed so far: the output estimate if no usage chunk arrives
     output_text: list[str] = field(default_factory=list[str])  # streamed content, in pieces
     cost: int | None = None  # nano-dollars charged; set once the request has settled
+
+    # For request_log (observability/request_log.py). The request as the input guardrails passed
+    # it: what the model is sent. The answer as the model wrote it (masked, before the values
+    # go back in), set only for apps that keep their requests.
+    checked_request: ChatCompletionRequest | None = None
+    answer: ResponseMessage | None = None
 
     # Output guardrails (pipeline/output.py), on the answer that went out. Never values.
     leaks: dict[str, int] = field(default_factory=dict[str, int])  # values the model brought

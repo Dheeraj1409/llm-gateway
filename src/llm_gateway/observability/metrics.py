@@ -153,6 +153,13 @@ CACHE_SIMILARITY = Histogram(
     buckets=(0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.92, 0.94, 0.95, 0.96, 0.97, 0.98, 0.99, 1.0),
 )
 
+REQUEST_LOG_DROPPED = Counter(
+    "gateway_request_log_dropped",
+    "Rows the request log didn't keep. full: MAX_PENDING rows were already waiting, e.g. while "
+    "Postgres is down. refused: Postgres refused the batch they were in.",
+    ["reason"],
+)
+
 _features: dict[str, set[str]] = {}
 _budgets_watched: set[tuple[str, str]] = set()
 

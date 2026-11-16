@@ -246,3 +246,16 @@ async def test_the_schema_rejects_a_bad_guardrail_rule(
     with pytest.raises(IntegrityError):
         async with engine.begin() as conn:
             await conn.execute(insert(guardrail_rules).values(row | values))
+
+
+async def test_the_key_lookup_returns_how_long_the_app_keeps_requests(engine: AsyncEngine) -> None:
+    from llm_gateway.admin import queries as admin_queries
+
+    _, secret = await queries.create_key(engine, "blog-writer", "prod")
+    found = await queries.find_active_key(engine, keys.digest(secret))
+    assert found is not None and found.log_days is None
+    await admin_queries.app_settings(engine, "blog-writer", {"log_days": 7})
+    found = await queries.find_active_key(engine, keys.digest(secret))
+    assert found is not None and found.log_days == 7
+    with pytest.raises(IntegrityError):
+        await admin_queries.app_settings(engine, "blog-writer", {"log_days": 31})

@@ -61,6 +61,14 @@ def check(ctx: RequestContext, req: ChatCompletionRequest) -> Checked:
     return Checked(masked, masker.values if policy.restore else None)
 
 
+def masked(req: ChatCompletionRequest) -> ChatCompletionRequest:
+    """The request with every value masked, whatever the feature's policy: for copies kept after
+    the request has ended, like the request log's."""
+    masker = Masker()
+    messages = [_masked(m, masker) for m in req.messages]
+    return req.model_copy(update={"messages": messages}) if masker.values else req
+
+
 def _scan(ctx: RequestContext, req: ChatCompletionRequest) -> None:
     policy = ctx.guardrails
     if policy.injection == "off" and not policy.deny:

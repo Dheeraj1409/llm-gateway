@@ -1,5 +1,9 @@
-"""gateway-admin: manage apps and keys until the admin page exists (Topic 15).
+"""gateway-admin: manage the gateway from a shell. The admin page (admin/) does most of the same;
+admin keys are made here only.
 
+    gateway-admin create-admin-key --name dheeraj
+    gateway-admin list-admin-keys
+    gateway-admin revoke-admin-key <key-id>
     gateway-admin create-app blog-writer
     gateway-admin create-key blog-writer --name prod
     gateway-admin list-keys [blog-writer]
@@ -16,8 +20,12 @@
                                          [--deny "salary of" --deny ...] [--no-deny]
                                          [--leaks off|flag|redact|block]
                                          [--format off|flag|reprompt] [--reset]
+    gateway-admin request-log blog-writer [--days 7|none]
     gateway-admin fetch-embedder
 
+`request-log` shows how many days the request log keeps the app's chat requests (masked) for
+the admin page to show and replay, and changes it; "none" stops keeping them, and deletes the
+ones kept within the hour.
 `limits` shows the app's rate limits and changes the ones given; "none" removes a limit.
 `budget` does the same for its budgets (US dollars), and shows its spend in each period.
 `route` shows the app's routing rules and changes the feature's: --model replaces the model
@@ -47,13 +55,14 @@ from redis.asyncio import Redis
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from llm_gateway.admin import queries as admin_queries
 from llm_gateway.auth import queries
 from llm_gateway.cache import embedder
 from llm_gateway.cache import queries as caching
 from llm_gateway.cache.policy import DEFAULT_POLICY, MAX_TTL_S, CachePolicy
 from llm_gateway.cache.store import CacheStore
 from llm_gateway.config import get_settings
-from llm_gateway.db import make_engine
+from llm_gateway.db import MAX_LOG_DAYS, make_engine
 from llm_gateway.guardrails import queries as guarding
 from llm_gateway.guardrails.policy import (
     DEFAULT_GUARDRAILS,
@@ -82,6 +91,10 @@ def main() -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gateway-admin")
     commands = parser.add_subparsers(dest="command", required=True)
+    create_admin = commands.add_parser("create-admin-key", help="for the admin page")
+    create_admin.add_argument("--name", required=True, help="whose key, e.g. dheeraj")
+    commands.add_parser("list-admin-keys")
+    commands.add_parser("revoke-admin-key").add_argument("key_id", type=UUID)
     commands.add_parser("create-app").add_argument("app_id", help="a slug, e.g. blog-writer")
     create_key = commands.add_parser("create-key")
     create_key.add_argument("app_id")
@@ -124,6 +137,9 @@ def _parser() -> argparse.ArgumentParser:
     guard.add_argument("--leaks", choices=("off", "flag", "redact", "block"), default=_UNCHANGED)
     guard.add_argument("--format", choices=("off", "flag", "reprompt"), default=_UNCHANGED)
     guard.add_argument("--reset", action="store_true", help="back to the default")
+    log = commands.add_parser("request-log", help="how many days the app's requests are kept")
+    log.add_argument("app_id")
+    log.add_argument("--days", type=_days, default=_UNCHANGED, help=f"1-{MAX_LOG_DAYS}, none")
     commands.add_parser("fetch-embedder", help="download the semantic cache's model")
     return parser
 
@@ -185,6 +201,14 @@ def _phrase(value: str) -> str:
     return phrase
 
 
+def _days(value: str) -> int | None:
+    if value == "none":
+        return None
+    if not value.isdigit() or not 1 <= int(value) <= MAX_LOG_DAYS:
+        raise argparse.ArgumentTypeError(f"days, from 1 to {MAX_LOG_DAYS}, or 'none'")
+    return int(value)
+
+
 def _percent(value: str) -> int:
     if not value.isdigit() or not 1 <= int(value) <= 99:
         raise argparse.ArgumentTypeError("an integer from 1 to 99")
@@ -204,6 +228,23 @@ async def _run(args: argparse.Namespace) -> int:
 
 async def _command(engine: AsyncEngine, args: argparse.Namespace) -> int:
     match args.command:
+        case "create-admin-key":
+            key_id, secret = await admin_queries.create_admin_key(engine, args.name)
+            print(
+                f"key id: {key_id}\nkey:    {secret}\nStore the key now: it can't be shown again."
+            )
+        case "list-admin-keys":
+            for k in await admin_queries.list_admin_keys(engine):
+                status = f"revoked {k.revoked_at:%Y-%m-%d %H:%M}" if k.revoked_at else "active"
+                used = f"{k.last_used_at:%Y-%m-%d %H:%M}" if k.last_used_at else "never"
+                print(f"{k.id}  {k.prefix}…  {k.name:<16} last used {used}  {status}")
+        case "revoke-admin-key":
+            if not await admin_queries.revoke_admin_key(engine, args.key_id):
+                print("error: no active admin key with that id", file=sys.stderr)
+                return 1
+            print("revoked: the admin API refuses it from now on")
+        case "request-log":
+            return await _request_log(engine, args)
         case "create-app":
             await queries.create_app(engine, args.app_id)
             print(f"created app {args.app_id}")
@@ -265,6 +306,21 @@ async def _budget(engine: AsyncEngine, args: argparse.Namespace) -> int:
     print(f"(periods in {settings.budget_timezone}; spend as the ledger has it, up to ~1 s behind)")
     if changes:
         print(f"gateway processes apply the change within {settings.auth_cache_ttl_s:g} s")
+    return 0
+
+
+async def _request_log(engine: AsyncEngine, args: argparse.Namespace) -> int:
+    changes = {} if args.days is _UNCHANGED else {"log_days": args.days}
+    settings = await admin_queries.app_settings(engine, args.app_id, changes)
+    if settings is None:
+        print(f"error: no app {args.app_id!r}", file=sys.stderr)
+        return 1
+    days = settings.log_days
+    print(f"keeps requests for {days} days" if days else "keeps no requests")
+    if changes:
+        print(f"gateway processes apply the change within {get_settings().auth_cache_ttl_s:g} s")
+        if days is None:
+            print("the requests kept are deleted within the hour")
     return 0
 
 

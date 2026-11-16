@@ -23,7 +23,8 @@ _INTERNAL_ERROR_BODY = to_json(INTERNAL_ERROR)
 class ObservabilityMiddleware:
     """Gives every request an id (bound to its log lines, returned as X-Request-Id) and a
     timeline. When the request ends it writes the request's one log line, updates the
-    metrics and exports the trace, all after the last byte has been sent.
+    metrics, exports the trace and queues the request log's row, all after the last byte has
+    been sent.
 
     It also answers unhandled errors itself. Starlette's ServerErrorMiddleware sits outside
     every user middleware, so its 500 would go out without X-Request-Id, and it re-raises,
@@ -126,6 +127,10 @@ def _finish(
         trace_id = tracing.export(exchange)
         metrics.record(exchange)
         log_request(exchange, trace_id)
+        # The gateway's lifespan sets it up (observability/request_log.py); other apps have none.
+        app = scope.get("app")
+        if (request_log := getattr(getattr(app, "state", None), "request_log", None)) is not None:
+            request_log.record(exchange)
     except Exception:
         log.exception("observability_failed")
 

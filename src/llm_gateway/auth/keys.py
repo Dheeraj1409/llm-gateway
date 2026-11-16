@@ -1,4 +1,5 @@
-"""App key format: "gwk_" + 43 url-safe characters (32 random bytes).
+"""App key format: "gwk_" + 43 url-safe characters (32 random bytes). Admin keys (admin/) are
+the same with "gwa_".
 
 The prefix lets secret scanners spot a leaked key, and lets the gateway reject a key that
 isn't one of ours (an OpenAI key sent by mistake) without a database lookup.
@@ -23,9 +24,10 @@ from llm_gateway.limits.rate import RateLimits
 from llm_gateway.routing.rules import RoutingRule
 
 PREFIX = "gwk_"
+ADMIN_PREFIX = "gwa_"
 _RANDOM_BYTES = 32
-_LENGTH = len(PREFIX) + 43  # base64 of 32 bytes, without padding
-_DISPLAY_LENGTH = len(PREFIX) + 8
+_RANDOM_LENGTH = 43  # base64 of 32 bytes, without padding
+_DISPLAY_LENGTH = 8  # random characters shown after the prefix
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +44,7 @@ class AppKey:
     guardrails: Mapping[str, GuardrailPolicy] = field(
         default_factory=dict[str, GuardrailPolicy]
     )  # by feature
+    log_days: int | None = None  # how long request_log keeps the app's requests; None: not kept
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,14 +54,15 @@ class NewKey:
     prefix: str
 
 
-def generate() -> NewKey:
-    secret = PREFIX + secrets.token_urlsafe(_RANDOM_BYTES)
-    return NewKey(secret=secret, digest=digest(secret), prefix=secret[:_DISPLAY_LENGTH])
+def generate(prefix: str = PREFIX) -> NewKey:
+    secret = prefix + secrets.token_urlsafe(_RANDOM_BYTES)
+    shown = secret[: len(prefix) + _DISPLAY_LENGTH]
+    return NewKey(secret=secret, digest=digest(secret), prefix=shown)
 
 
 def digest(secret: str) -> bytes:
     return hashlib.sha256(secret.encode()).digest()
 
 
-def is_well_formed(secret: str) -> bool:
-    return len(secret) == _LENGTH and secret.startswith(PREFIX)
+def is_well_formed(secret: str, prefix: str = PREFIX) -> bool:
+    return len(secret) == len(prefix) + _RANDOM_LENGTH and secret.startswith(prefix)

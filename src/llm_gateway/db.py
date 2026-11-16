@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     Double,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     MetaData,
@@ -45,6 +46,7 @@ FEATURE = "^[a-z0-9][a-z0-9_-]{0,63}$"  # as in GatewayOptions.feature
 # NULL passes a CHECK, so this only rejects a limit of 0 or less.
 LIMITS_POSITIVE = "rpm_limit > 0 AND tpm_limit > 0 AND user_rpm_limit > 0 AND user_tpm_limit > 0"
 BUDGETS_POSITIVE = "daily_budget_usd > 0 AND monthly_budget_usd > 0"
+MAX_LOG_DAYS = 30  # the longest an app's requests are kept in request_log
 
 apps = Table(
     "apps",
@@ -61,9 +63,13 @@ apps = Table(
     # Budgets in US dollars (limits/budget.py); NULL means no budget.
     Column("daily_budget_usd", Numeric(16, 6)),
     Column("monthly_budget_usd", Numeric(16, 6)),
+    # Days request_log keeps the app's chat requests (observability/request_log.py); NULL: none
+    # are kept.
+    Column("log_days", SmallInteger),
     CheckConstraint(f"id ~ '{SLUG}'", name="id_is_slug"),
     CheckConstraint(LIMITS_POSITIVE, name="limits_positive"),
     CheckConstraint(BUDGETS_POSITIVE, name="budgets_positive"),
+    CheckConstraint(f"log_days BETWEEN 1 AND {MAX_LOG_DAYS}", name="log_days_range"),
 )
 
 app_keys = Table(
@@ -161,6 +167,49 @@ guardrail_rules = Table(
     CheckConstraint(f"cardinality(deny) <= {MAX_DENY_PHRASES}", name="deny_limit"),
     CheckConstraint("leaks IN ('off', 'flag', 'redact', 'block')", name="leaks_known"),
     CheckConstraint("format IN ('off', 'flag', 'reprompt')", name="format_known"),
+)
+
+
+# Who may use the admin API (admin/). Keys are made and revoked with gateway-admin only, never
+# through the API, so a stolen admin key can't make itself a spare. Stored like app keys.
+admin_keys = Table(
+    "admin_keys",
+    metadata,
+    Column("id", Uuid, primary_key=True, server_default=text("gen_random_uuid()")),
+    Column("name", Text, nullable=False),  # whose key: it names them in the admin's log lines
+    Column("key_hash", LargeBinary, nullable=False, unique=True),
+    Column("prefix", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("last_used_at", DateTime(timezone=True)),
+    Column("revoked_at", DateTime(timezone=True)),
+)
+
+# Chat requests of the apps that keep them (apps.log_days), for the admin page: what a feature
+# was asked and answered, to replay against another model. Masked, see
+# observability/request_log.py. No foreign key, like usage_daily: rows are written in batches.
+request_log = Table(
+    "request_log",
+    metadata,
+    Column("id", Uuid, primary_key=True),  # the request id, as in X-Request-Id
+    Column("app_id", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),  # when the request arrived
+    Column("feature", Text, nullable=False),
+    Column("user_id", Text, nullable=False),
+    Column("requested_model", Text, nullable=False),
+    Column("provider", Text),  # the model that answered, or wrote the cached answer
+    Column("model", Text),
+    Column("stream", Boolean, nullable=False),
+    Column("status", SmallInteger),  # HTTP; NULL: the client left before a response
+    Column("error_code", Text),
+    Column("cache", Text),  # cache/policy.py Result
+    Column("flags", ARRAY(Text), nullable=False),  # as in x-gateway-flagged
+    Column("prompt_tokens", Integer),
+    Column("completion_tokens", Integer),
+    Column("cost_nano_usd", BigInteger),
+    Column("duration_ms", Double, nullable=False),
+    Column("request", Text),  # JSON: the request as the model got it; NULL if not kept
+    Column("answer", Text),  # JSON: content, tool_calls, finish_reason; NULL if none
+    Index("ix_request_log_app_id_created_at", "app_id", "created_at"),
 )
 
 

@@ -71,7 +71,7 @@ async def complete(
     cache: Cache,
 ) -> ChatCompletion:
     checked = guardrails.check(ctx, req)
-    req = checked.req
+    req = ctx.checked_request = checked.req
     checks = output.prepare(ctx, req)
     plan = _route(ctx, req, router)
     lookup = await cache.lookup(ctx, req, plan.routes[0].model.id)
@@ -82,6 +82,8 @@ async def complete(
         reply = await _call(ctx, req, plan, admission, checks)
         output.check_leaks(ctx, checks, reply)
         _store(ctx, reply, cache, lookup)
+    if ctx.log_days is not None:  # a copy: restoring changes the reply in place
+        ctx.answer = reply.choices[0].message.model_copy(deep=True)
     return reply if checked.values is None else guardrails.restore(reply, checked.values)
 
 
@@ -94,7 +96,7 @@ async def _call(
 ) -> ChatCompletion:
     ticket = await admission.admit(ctx, plan.routes[0].model.price, tokens.output_cap(req))
     try:
-        reply = await with_fallback(ctx, plan.routes, partial(_complete, ctx, req))
+        reply = await with_fallback(ctx, plan.routes, partial(attempt, ctx, req))
         if (problem := output.format_problem(checks, reply)) is not None:
             ctx.format_error = problem.kind
             if checks.reprompt:
@@ -119,7 +121,7 @@ async def _reprompt(
     route = next(r for r in plan.routes if r.model.id == ctx.model)
     again = output.reprompt_request(req, checks, first, problem)
     try:
-        reply = await with_fallback(ctx, [route], partial(_complete, ctx, again))
+        reply = await with_fallback(ctx, [route], partial(attempt, ctx, again))
     except GatewayError:
         ctx.reprompt = "failed"
         ctx.outcome, ctx.upstream_error, ctx.upstream_detail = "ok", None, None  # first's
@@ -144,9 +146,10 @@ def _store(ctx: RequestContext, reply: ChatCompletion, cache: Cache, lookup: Loo
             cache.save(lookup, ctx, message.content)
 
 
-async def _complete(
+async def attempt(
     ctx: RequestContext, req: ChatCompletionRequest, route: ChatRoute, permit: Permit
 ) -> ChatCompletion:
+    """One call to the route's model, for with_fallback. Also replays a logged request (admin/)."""
     ctx.calling(route.model)
     start = Timeline.now()
     try:
@@ -176,12 +179,14 @@ async def open_stream(
     reads the body, so this wait is what lets a failure up to the first chunk still be an
     ordinary HTTP error, and lets it be retried or fall back."""
     checked = guardrails.check(ctx, req)
-    req = checked.req
+    req = ctx.checked_request = checked.req
     checks = output.prepare(ctx, req)
     plan = _route(ctx, req, router)
     lookup = await cache.lookup(ctx, req, plan.routes[0].model.id)
     if lookup.hit is not None:
         admission.record_cache_hit(ctx, lookup.hit)
+        if ctx.log_days is not None:
+            ctx.answer = ResponseMessage(content=lookup.hit.content)
         content = lookup.hit.content
         if checked.values is not None:
             content = pii.restore(content, checked.values)
@@ -276,6 +281,9 @@ async def _relay(
         guard.finish(ctx)
         if ctx.outcome == "ok" and ctx.finish_reason == "stop" and ctx.answer_clean:
             store.cache.save(store.lookup, ctx, "".join(ctx.output_text))
+        if ctx.log_days is not None:
+            text = "".join(ctx.output_text)
+            ctx.answer = ResponseMessage(content=text or None, tool_calls=guard.tool_calls())
     yield last
 
 

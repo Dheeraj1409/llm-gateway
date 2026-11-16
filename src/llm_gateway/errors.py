@@ -77,6 +77,13 @@ class NotFoundError(GatewayError):
     error_type = "not_found_error"
 
 
+class ConflictError(GatewayError):
+    """Admin API: the request clashes with what is stored, e.g. an app that already exists."""
+
+    status_code = 409
+    error_type = "conflict_error"
+
+
 class RateLimitError(GatewayError):
     """Retrying after the wait will work, so the SDK's automatic retry is welcome. The OpenAI
     SDK waits for retry-after-ms (or Retry-After, whole seconds) when it is at most 60 s."""
