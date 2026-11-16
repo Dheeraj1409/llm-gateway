@@ -8,13 +8,21 @@ no real feature can take, since features must start with a letter or digit).
 Each process has its own registry, so run one uvicorn worker per container and scale by
 adding containers. /metrics is unauthenticated, like /health: the ingress must route only
 /v1/* to the gateway.
+
+Other modules update metrics of their own here (circuits, budget alerts), so this module
+imports the request types for type checking only: at runtime it depends on nothing of ours.
 """
+
+from typing import TYPE_CHECKING
 
 import structlog
 from fastapi import APIRouter, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
-from llm_gateway.observability.exchange import Exchange
+from llm_gateway.routing.catalog import NANO_PER_USD
+
+if TYPE_CHECKING:
+    from llm_gateway.observability.exchange import Exchange
 
 log = structlog.get_logger()
 router = APIRouter(include_in_schema=False)
@@ -55,6 +63,23 @@ RATE_LIMIT = Counter(
     "unchecked), or the limit that refused the request (rpm, tpm, user_rpm, user_tpm).",
     ["app", "result"],
 )
+COST = Counter(
+    "gateway_llm_cost_usd",
+    "Money spent on model calls, in US dollars at the catalog's prices.",
+    ["app", "feature", "provider", "model"],
+)
+BUDGET = Counter(
+    "gateway_budget_checks",
+    "Budget checks by result: ok, unavailable (Redis or the ledger failed, so the request was "
+    "refused), or the budget that refused the request (daily, monthly).",
+    ["app", "result"],
+)
+BUDGET_ALERTS = Counter(
+    "gateway_budget_alerts",
+    "Budgets whose spend reached 80% for the first time in their period (counted once across "
+    "all processes): what to alert the app's owner on.",
+    ["app", "period"],
+)
 # Latency histograms count successful requests only: a fast failure would pull the
 # percentiles down. Feature isn't a label here: each label value costs one series per bucket.
 DURATION = Histogram(
@@ -81,12 +106,14 @@ OVERHEAD = Histogram(
 _features: dict[str, set[str]] = {}
 
 
-def record(x: Exchange) -> None:
+def record(x: "Exchange") -> None:
     error = "" if x.error is None else (x.error.code or x.error.type)
     status = "none" if x.status is None else str(x.status)
     REQUESTS.labels(x.route or "unmatched", status, error).inc()
     if x.ctx is not None and x.ctx.rate_limit is not None:
         RATE_LIMIT.labels(x.ctx.app_id, x.ctx.rate_limit).inc()
+    if x.ctx is not None and x.ctx.budget is not None:
+        BUDGET.labels(x.ctx.app_id, x.ctx.budget).inc()
 
     ctx = x.routed
     if ctx is None:
@@ -102,6 +129,8 @@ def record(x: Exchange) -> None:
         TOKENS.labels(ctx.app_id, feature, provider, model, "prompt").inc(ctx.prompt_tokens)
     if ctx.completion_tokens is not None:
         TOKENS.labels(ctx.app_id, feature, provider, model, "completion").inc(ctx.completion_tokens)
+    if ctx.cost:
+        COST.labels(ctx.app_id, feature, provider, model).inc(ctx.cost / NANO_PER_USD)
     if ctx.outcome != "ok":
         return
     stream = "true" if ctx.stream else "false"

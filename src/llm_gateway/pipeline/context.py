@@ -1,9 +1,11 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
+from llm_gateway.limits.budget import Budgets, BudgetStatus
 from llm_gateway.limits.rate import LimitName, RateLimits, Status
 from llm_gateway.observability.timeline import LLM_STEP, Timeline
 from llm_gateway.providers.base import UpstreamError, UpstreamErrorKind
+from llm_gateway.routing.catalog import ChatModel, EmbeddingModel, Price
 from llm_gateway.routing.rules import Arm, RouteSource, RoutingRule
 from llm_gateway.schemas.chat import FinishReason
 
@@ -24,6 +26,7 @@ class RequestContext:
     feature: str
     stream: bool = False
     limits: RateLimits = RateLimits()  # the app's, cached with its key
+    budgets: Budgets = Budgets()  # the app's, cached with its key
     rule: RoutingRule | None = None  # the app's rule for this feature, cached with its key
 
     prompt_estimate: int = 0  # our count before the call (limits/tokens.py): routing, limits
@@ -31,6 +34,8 @@ class RequestContext:
     experiment: Arm | None = None
     # None: the app has no rate limits. Else the check's status, or the limit that refused it.
     rate_limit: Status | LimitName | None = None
+    # None: the app has no budgets. Else "ok", or why it was refused.
+    budget: BudgetStatus | None = None
 
     circuit_open: list[str] = field(default_factory=list)  # models skipped: out of rotation
     attempt_errors: list[str] = field(default_factory=list)  # each failed attempt's detail
@@ -38,6 +43,7 @@ class RequestContext:
     # From here on: the latest attempt, which is the one that answered if any did.
     provider: str | None = None  # set when a call starts: without one, no model was called
     model: str | None = None  # the concrete model called
+    price: Price | None = None  # that model's
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     finish_reason: FinishReason | None = None
@@ -46,16 +52,17 @@ class RequestContext:
     upstream_error: UpstreamErrorKind | None = None
     upstream_detail: str | None = None  # can hold the provider's own message, so logs only
     output_chars: int = 0  # streamed so far: the output estimate if no usage chunk arrives
+    cost: int | None = None  # nano-dollars charged; set once the request has settled
 
     @property
     def completion_id(self) -> str:
         """The response id, so an id a client reports leads straight to our logs."""
         return f"chatcmpl-{self.request_id}"
 
-    def calling(self, provider: str, model: str) -> None:
+    def calling(self, model: ChatModel | EmbeddingModel) -> None:
         """Set when an attempt starts, not when routed: a request the limits refuse never
         reached a model, and a fallback changes the model between attempts."""
-        self.provider, self.model = provider, model
+        self.provider, self.model, self.price = model.provider, model.id, model.price
         self.outcome, self.upstream_error, self.upstream_detail = "interrupted", None, None
 
     def fail(self, error: UpstreamError) -> None:

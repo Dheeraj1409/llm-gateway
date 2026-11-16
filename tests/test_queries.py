@@ -6,6 +6,7 @@ database: every test drops and recreates the tables.
 
 import os
 from collections.abc import AsyncGenerator
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from llm_gateway.auth import keys, queries
 from llm_gateway.db import metadata
+from llm_gateway.limits.budget import Budgets
 from llm_gateway.limits.rate import RateLimits
 from llm_gateway.routing import queries as routing
 from llm_gateway.routing.rules import Experiment, RoutingRule
@@ -92,6 +94,23 @@ async def test_the_key_lookup_returns_the_apps_limits(engine: AsyncEngine) -> No
     assert await queries.set_limits(engine, "no-such-app", {"rpm": 1}) is None
     with pytest.raises(IntegrityError):
         await queries.set_limits(engine, "blog-writer", {"tpm": 0})
+
+
+async def test_the_key_lookup_returns_the_apps_budgets(engine: AsyncEngine) -> None:
+    _, secret = await queries.create_key(engine, "blog-writer", "prod")
+    assert await queries.set_budgets(engine, "blog-writer", {}) == Budgets()
+
+    changes = {"daily": Decimal("5"), "monthly": Decimal("0.000001")}
+    budgets = await queries.set_budgets(engine, "blog-writer", changes)
+    assert budgets == Budgets(daily=5_000_000_000, monthly=1_000)  # nano-dollars
+    found = await queries.find_active_key(engine, keys.digest(secret))
+    assert found is not None and found.budgets == budgets and found.limits == RateLimits()
+
+    removed = await queries.set_budgets(engine, "blog-writer", {"daily": None})
+    assert removed == Budgets(monthly=1_000)
+    assert await queries.set_budgets(engine, "no-such-app", {"daily": Decimal(1)}) is None
+    with pytest.raises(IntegrityError):
+        await queries.set_budgets(engine, "blog-writer", {"monthly": Decimal(0)})
 
 
 async def test_a_key_brings_its_apps_routing_rules_only(engine: AsyncEngine) -> None:

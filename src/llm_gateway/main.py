@@ -1,10 +1,11 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import partial
+from zoneinfo import ZoneInfo
 
 import structlog
 from fastapi import FastAPI
-from redis.asyncio import Redis
+from redis.asyncio import BlockingConnectionPool, Redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -15,11 +16,15 @@ from llm_gateway.auth.store import KeyStore
 from llm_gateway.config import Settings, get_settings
 from llm_gateway.db import make_engine
 from llm_gateway.errors import install_error_handlers
+from llm_gateway.limits import ledger
+from llm_gateway.limits.budget import BudgetGuard
+from llm_gateway.limits.ledger import UsageLedger
 from llm_gateway.limits.rate import RateLimiter
 from llm_gateway.observability import metrics
 from llm_gateway.observability.logging import setup_logging
 from llm_gateway.observability.middleware import ObservabilityMiddleware
 from llm_gateway.observability.tracing import setup_tracing
+from llm_gateway.pipeline.admission import Admission
 from llm_gateway.providers.registry import build_providers
 from llm_gateway.routing.catalog import build_catalog
 from llm_gateway.routing.circuit import Circuits
@@ -35,11 +40,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     tracer_provider = setup_tracing(settings)
     app.state.db = make_engine(settings)
     app.state.redis = make_redis(settings)
-    app.state.limiter = RateLimiter(app.state.redis, timeout_s=settings.redis_timeout_s)
+    app.state.ledger = UsageLedger(app.state.db)
+    app.state.admission = Admission(
+        RateLimiter(app.state.redis, timeout_s=settings.redis_timeout_s),
+        BudgetGuard(
+            app.state.redis,
+            partial(ledger.spent, app.state.db),
+            timeout_s=settings.redis_timeout_s,
+        ),
+        app.state.ledger,
+        ZoneInfo(settings.budget_timezone),
+    )
     app.state.providers = build_providers(settings)
     app.state.circuits = Circuits(app.state.redis, timeout_s=settings.redis_timeout_s)
     app.state.router = Router(build_catalog(settings), app.state.providers, app.state.circuits)
     app.state.circuits.start()
+    app.state.ledger.start()
     app.state.keys = KeyStore(
         partial(find_active_key, app.state.db),
         ttl_s=settings.auth_cache_ttl_s,
@@ -54,7 +70,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await app.state.circuits.aclose()
         await app.state.providers.aclose()
         await app.state.keys.drain()
-        await app.state.limiter.drain()
+        await app.state.admission.drain()
+        await app.state.ledger.aclose()  # after the settlements, which record into it
         await app.state.redis.aclose()
         await app.state.db.dispose()
         if tracer_provider is not None:
@@ -65,13 +82,23 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 def make_redis(settings: Settings) -> Redis:
     """redis-py's defaults (5 s timeouts, 10 retries with back-off) would hold each request for
     up to a minute on a hung Redis. One immediate retry on a connection error replaces a pooled
-    connection that died, e.g. when Redis restarted; a timeout isn't retried."""
-    return Redis.from_url(
+    connection that died, e.g. when Redis restarted; a timeout isn't retried.
+
+    Its default pool also fails a call outright once 100 connections are in use. A burst of 50
+    concurrent requests gets there (each makes up to two calls, and two settlements follow in
+    the background), and the error looked like an outage: the rate limits failed open, the
+    budgets closed. A blocking pool makes a call wait for a free connection instead. The wait
+    has no limit of its own: every caller's asyncio.timeout bounds it, and ends it as a timeout
+    rather than a connection error, which would make the budgets skip Redis."""
+    pool = BlockingConnectionPool.from_url(
         settings.redis_url.get_secret_value(),
+        max_connections=settings.redis_max_connections,
+        timeout=None,
         socket_timeout=settings.redis_timeout_s,
         socket_connect_timeout=settings.redis_timeout_s,
         retry=Retry(NoBackoff(), 1, supported_errors=(RedisConnectionError,)),
     )
+    return Redis.from_pool(pool)  # the client owns the pool: aclose() closes it
 
 
 def create_app() -> FastAPI:

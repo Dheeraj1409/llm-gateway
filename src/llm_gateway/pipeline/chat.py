@@ -3,15 +3,17 @@
 The steps don't share an interface: a cache hit skips the rest, retries wrap only the provider
 call, and output guardrails may call the provider again. So each step is an explicit call:
 
-    route -> rate limits -> provider call (retries + fallback: pipeline/retry.py) -> settle
+    route -> budgets, rate limits (pipeline/admission.py)
+          -> provider call (retries + fallback: pipeline/retry.py) -> settle
 
 Routing comes first because it does no I/O and can refuse the request (unknown model, too
-long): such a request then spends none of the caller's quota and never touches Redis.
+long): such a request then spends none of the caller's quota and never touches Redis. It also
+tells the budget check which model's price to reserve at.
 
 The app key is already checked (api/auth.py) when these run. Later topics add, in order:
-input guardrails (12) before routing; budgets (10) next to the rate limits; a cache lookup
-(11) before the provider call, keyed on the routed model so an experiment's arms never share
-answers; output guardrails (13), the cache write (11) and the budget charge (10) after it.
+input guardrails (12) before routing; a cache lookup (11) before the provider call, keyed on
+the routed model so an experiment's arms never share answers; output guardrails (13) and the
+cache write (11) after it.
 Each step records its time on ctx.timeline; the middleware logs the request and builds its
 metrics and trace once the response is sent.
 """
@@ -26,9 +28,8 @@ from pydantic_core import to_json
 
 from llm_gateway.errors import from_upstream
 from llm_gateway.limits import tokens
-from llm_gateway.limits.rate import RateLimiter, Reservation
 from llm_gateway.observability.timeline import Timeline
-from llm_gateway.pipeline.admission import admit, used_tokens
+from llm_gateway.pipeline.admission import Admission, Ticket
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.pipeline.retry import with_fallback
 from llm_gateway.providers.base import UpstreamError
@@ -45,20 +46,20 @@ DONE = b"data: [DONE]\n\n"
 
 
 async def complete(
-    ctx: RequestContext, req: ChatCompletionRequest, router: Router, limiter: RateLimiter
+    ctx: RequestContext, req: ChatCompletionRequest, router: Router, admission: Admission
 ) -> ChatCompletion:
     plan = _route(ctx, req, router)
-    reservation = await admit(ctx, limiter, tokens.output_cap(req))
+    ticket = await admission.admit(ctx, plan.routes[0].model.price, tokens.output_cap(req))
     try:
         return await with_fallback(ctx, plan.routes, partial(_complete, ctx, req))
     finally:
-        reservation.settle(used_tokens(ctx, generated=False))
+        ticket.settle(ctx, generated=False)
 
 
 async def _complete(
     ctx: RequestContext, req: ChatCompletionRequest, route: ChatRoute, permit: Permit
 ) -> ChatCompletion:
-    ctx.calling(route.model.provider, route.model.id)
+    ctx.calling(route.model)
     start = Timeline.now()
     try:
         reply = await route.provider.chat(req, route.model.id)
@@ -77,19 +78,19 @@ async def _complete(
 
 
 async def open_stream(
-    ctx: RequestContext, req: ChatCompletionRequest, router: Router, limiter: RateLimiter
+    ctx: RequestContext, req: ChatCompletionRequest, router: Router, admission: Admission
 ) -> AsyncGenerator[bytes]:
     """Returns once the first chunk has arrived. Starlette sends 200 and the headers before it
     reads the body, so this wait is what lets a failure up to the first chunk still be an
     ordinary HTTP error, and lets it be retried or fall back."""
     plan = _route(ctx, req, router)
-    reservation = await admit(ctx, limiter, tokens.output_cap(req))
+    ticket = await admission.admit(ctx, plan.routes[0].model.price, tokens.output_cap(req))
     try:
         started = await with_fallback(ctx, plan.routes, partial(_first_chunk, ctx, req))
     except BaseException:
-        reservation.settle(used_tokens(ctx, generated=False))
+        ticket.settle(ctx, generated=False)
         raise
-    return _relay(ctx, req, started, reservation)
+    return _relay(ctx, req, started, ticket)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +107,7 @@ class _Started:
 async def _first_chunk(
     ctx: RequestContext, req: ChatCompletionRequest, route: ChatRoute, permit: Permit
 ) -> _Started:
-    ctx.calling(route.model.provider, route.model.id)
+    ctx.calling(route.model)
     start = Timeline.now()
     chunks = route.provider.chat_stream(req, route.model.id)
     try:
@@ -123,7 +124,7 @@ async def _first_chunk(
 
 
 async def _relay(
-    ctx: RequestContext, req: ChatCompletionRequest, started: _Started, reservation: Reservation
+    ctx: RequestContext, req: ChatCompletionRequest, started: _Started, ticket: Ticket
 ) -> AsyncGenerator[bytes]:
     """SSE events for the client. [DONE] goes out only after a complete answer. A failure
     after the first byte can't change the 200, so it goes out as an error event in our
@@ -151,7 +152,7 @@ async def _relay(
         if ctx.outcome == "interrupted":
             circuit.release(started.permit)
         ctx.end_call(started.start)
-        reservation.settle(used_tokens(ctx, generated=True))
+        ticket.settle(ctx, generated=True)
     yield last
 
 

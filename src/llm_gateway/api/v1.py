@@ -28,15 +28,15 @@ async def chat_completions(
     ctx = _context(request, caller, "chat", body.model, body.gateway, stream=body.stream)
     state = request.app.state
     if body.stream:
-        return EventStreamResponse(await chat.open_stream(ctx, body, state.router, state.limiter))
-    return _json(await chat.complete(ctx, body, state.router, state.limiter))
+        return EventStreamResponse(await chat.open_stream(ctx, body, state.router, state.admission))
+    return _json(await chat.complete(ctx, body, state.router, state.admission))
 
 
 @router.post("/embeddings", response_model=EmbeddingResponse)
 async def embeddings(body: EmbeddingRequest, request: Request, caller: Caller) -> Response:
     ctx = _context(request, caller, "embeddings", body.model, body.gateway)
     state = request.app.state
-    return _json(await embed(ctx, body, state.router, state.limiter))
+    return _json(await embed(ctx, body, state.router, state.admission))
 
 
 class EventStreamResponse(StreamingResponse):
@@ -76,6 +76,7 @@ def _context(
         feature=gateway.feature,
         stream=stream,
         limits=caller.limits,
+        budgets=caller.budgets,
         rule=caller.routing.get(gateway.feature),
     )
     request.state.ctx = ctx  # read back by the middleware when the request ends

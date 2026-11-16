@@ -6,8 +6,8 @@ TEST_REDIS_URL names a throwaway database: every test flushes it.
 
 import os
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import Any, cast
+from collections.abc import AsyncGenerator
+from typing import cast
 from uuid import UUID
 
 import anyio
@@ -16,7 +16,6 @@ import pytest
 from fastapi import FastAPI
 from prometheus_client import REGISTRY
 from redis.asyncio import Redis
-from redis.exceptions import ConnectionError as RedisConnectionError
 from structlog.testing import capture_logs
 
 from llm_gateway.auth.keys import AppKey
@@ -30,8 +29,10 @@ from llm_gateway.pipeline.context import RequestContext
 from tests.fakes import (
     AUTH_HEADER,
     TEST_KEY,
+    BrokenScripts,
     FakeLookup,
     FakeProvider,
+    admission,
     chat_request,
     fake_router,
     gateway_app,
@@ -177,23 +178,6 @@ async def test_keys_share_the_apps_hash_tag_and_expire(limiter: RateLimiter, red
 # ---------------------------------------------------------------- failing open (no Redis)
 
 
-class BrokenScripts:
-    """Stands in for a Redis whose every call fails, or hangs."""
-
-    def __init__(self, hang: bool = False) -> None:
-        self.calls = 0
-        self.hang = hang
-
-    def register_script(self, script: str) -> Callable[..., Awaitable[Any]]:
-        async def call(**_: Any) -> Any:
-            self.calls += 1
-            if self.hang:
-                await anyio.sleep_forever()
-            raise RedisConnectionError("down")
-
-        return call
-
-
 @pytest.mark.parametrize("hang", [False, True])
 async def test_a_failing_redis_lets_requests_through_then_is_skipped(
     hang: bool, monkeypatch: pytest.MonkeyPatch
@@ -226,11 +210,11 @@ async def test_an_app_without_limits_never_calls_redis() -> None:
 def test_tokens_used_come_from_the_provider_or_the_streamed_text() -> None:
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "a", "u1", "default")
     ctx.prompt_estimate = 50
-    assert used_tokens(ctx, generated=False) == 0  # failed before any output
+    assert used_tokens(ctx, generated=False) == (0, 0)  # failed before any output
     ctx.output_chars = 41
-    assert used_tokens(ctx, generated=True) == 50 + 11  # the stream ended without usage
+    assert used_tokens(ctx, generated=True) == (50, 11)  # the stream ended without usage
     ctx.prompt_tokens, ctx.completion_tokens = 40, 9
-    assert used_tokens(ctx, generated=True) == 49
+    assert used_tokens(ctx, generated=True) == (40, 9)
 
 
 # ---------------------------------------------------------------- through the API
@@ -306,7 +290,7 @@ async def test_a_stream_is_charged_its_usage_or_an_estimate(
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "test-app", "u1", "default")
     ctx.limits = RateLimits(tpm=60)
     router = fake_router(FakeProvider())
-    events = await chat.open_stream(ctx, chat_request(stream=True), router, limiter)
+    events = await chat.open_stream(ctx, chat_request(stream=True), router, admission(limiter))
     for _ in range(read):
         await anext(events)
     await events.aclose()

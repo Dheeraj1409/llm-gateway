@@ -16,6 +16,13 @@ class Settings(BaseSettings):
     # process is CPU-bound, and 50 ms switched the rate limits off under overload. A failure
     # makes the limiter skip Redis for a second, so even a hung Redis costs little.
     redis_timeout_s: float = 0.25
+    # Per process. Calls beyond it wait for a free connection (main.make_redis). Mind Redis'
+    # maxclients (10000 by default) across all gateway processes.
+    redis_max_connections: int = Field(default=200, gt=0)
+
+    # Budget periods are calendar days and months in this zone, e.g. "Asia/Kolkata"; see
+    # limits/budget.py. Changing it moves the ledger's day boundaries from then on.
+    budget_timezone: str = "UTC"
 
     # A revoked key keeps working for up to this long; see auth/store.py.
     auth_cache_ttl_s: float = 30.0

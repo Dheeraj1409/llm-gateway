@@ -30,6 +30,7 @@ from llm_gateway.config import Settings
 from llm_gateway.observability.exchange import Exchange
 from llm_gateway.observability.timeline import LLM_STEP, Step, Timeline
 from llm_gateway.pipeline.context import RequestContext
+from llm_gateway.routing.catalog import NANO_PER_USD
 
 _tracer = trace.get_tracer("llm_gateway")
 _propagator = TraceContextTextMapPropagator()
@@ -111,6 +112,8 @@ def _root_attributes(x: Exchange) -> dict[str, Any]:
     if x.error is not None:
         attributes["error.type"] = x.error.code or x.error.type
     if (ctx := x.ctx) is not None:
+        if ctx.budget is not None:
+            attributes["gateway.budget"] = ctx.budget
         if ctx.rate_limit is not None:
             attributes["gateway.rate_limit"] = ctx.rate_limit
         if ctx.route is not None:
@@ -166,6 +169,8 @@ def _llm_attributes(ctx: RequestContext, step: Step, t: Timeline, *, last: bool)
         attributes["gen_ai.usage.input_tokens"] = ctx.prompt_tokens
     if ctx.completion_tokens is not None:
         attributes["gen_ai.usage.output_tokens"] = ctx.completion_tokens
+    if ctx.cost is not None:
+        attributes["gen_ai.usage.cost"] = ctx.cost / NANO_PER_USD  # Langfuse: the total cost
     if ctx.finish_reason is not None:
         attributes["gen_ai.response.finish_reasons"] = [ctx.finish_reason]
     if ctx.stream and t.first_byte is not None:

@@ -9,22 +9,25 @@ from llm_gateway.errors import GatewayError, InvalidRequestError, NotFoundError
 from llm_gateway.observability.timeline import Timeline
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.providers.registry import Providers
-from llm_gateway.routing.catalog import Catalog, ChatModel, EmbeddingModel
+from llm_gateway.routing.catalog import Catalog, ChatModel, EmbeddingModel, Price
 from llm_gateway.routing.circuit import Circuits
 from llm_gateway.routing.router import ChatPlan, Router
 from llm_gateway.routing.rules import Experiment, RoutingRule, in_treatment
 from tests.fakes import FakeProvider, chat_request
 
-SMALL = ChatModel("a-small", "a", context_window=1_000, tools=False)
-MID = ChatModel("a-mid", "a", context_window=8_000)
-BIG = ChatModel("b-big", "b", context_window=100_000)
+FREE = Price(0)
+SMALL = ChatModel("a-small", "a", context_window=1_000, price=FREE, tools=False)
+MID = ChatModel("a-mid", "a", context_window=8_000, price=FREE)
+BIG = ChatModel("b-big", "b", context_window=100_000, price=FREE)
 TIERS = {
     "lite": ("a-small", "a-mid"),
     "standard": ("a-mid", "b-big"),
     "pro": ("b-big",),
     "reasoning": (),
 }
-CATALOG = Catalog(chat=(SMALL, MID, BIG), tiers=TIERS, embedding=(EmbeddingModel("embed-a", "a"),))
+CATALOG = Catalog(
+    chat=(SMALL, MID, BIG), tiers=TIERS, embedding=(EmbeddingModel("embed-a", "a", FREE),)
+)
 TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
 
 
@@ -195,7 +198,7 @@ def test_an_experiment_naming_a_missing_model_is_skipped() -> None:
     [
         (TIERS | {"lite": ("nope",)}, (SMALL, MID, BIG), "tier 'lite' lists unknown models"),
         ({"lite": ()}, (SMALL,), "exactly the tiers"),
-        (TIERS, (SMALL, MID, BIG, ChatModel("pro", "a", 1)), "are tier names"),
+        (TIERS, (SMALL, MID, BIG, ChatModel("pro", "a", 1, FREE)), "are tier names"),
         (TIERS, (SMALL, SMALL, MID, BIG), "duplicate"),
     ],
 )

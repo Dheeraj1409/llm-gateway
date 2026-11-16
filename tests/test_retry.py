@@ -18,26 +18,27 @@ from llm_gateway.pipeline import chat, retry
 from llm_gateway.pipeline.context import RequestContext
 from llm_gateway.providers.base import UpstreamError, UpstreamErrorKind
 from llm_gateway.providers.registry import Providers
-from llm_gateway.routing.catalog import Catalog, ChatModel, EmbeddingModel
+from llm_gateway.routing.catalog import Catalog, ChatModel, EmbeddingModel, Price
 from llm_gateway.routing.circuit import Circuit, Circuits, Permit
 from llm_gateway.routing.router import Router
 from tests.fakes import (
     AUTH_HEADER,
     FakeProvider,
+    admission,
     chat_request,
     gateway_app,
-    unreachable_limiter,
 )
 
+FREE = Price(0)
 CATALOG = Catalog(
-    chat=(ChatModel("model-a", "ollama", 4096), ChatModel("model-b", "ollama", 4096)),
+    chat=(ChatModel("model-a", "ollama", 4096, FREE), ChatModel("model-b", "ollama", 4096, FREE)),
     tiers={
         "lite": ("model-a",),
         "standard": ("model-a", "model-b"),
         "pro": ("model-a",),
         "reasoning": ("model-a",),
     },
-    embedding=(EmbeddingModel("embed", "ollama"),),
+    embedding=(EmbeddingModel("embed", "ollama", FREE),),
 )
 A, B = "model-a", "model-b"
 CHAT = {
@@ -275,7 +276,7 @@ async def test_a_trial_stream_holds_its_slot_until_the_client_leaves() -> None:
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "app", "u1", "default")
     req = chat_request(stream=True)
 
-    events = await chat.open_stream(ctx, req, router, unreachable_limiter())
+    events = await chat.open_stream(ctx, req, router, admission())
     await anext(events)
     assert circuit.acquire() is None  # the trial is this stream, still going
     await events.aclose()  # the client left

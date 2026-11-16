@@ -1,20 +1,28 @@
 """Test doubles, no network: httpx2.MockTransport answers adapters; FakeProvider is one."""
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from datetime import UTC
+from functools import partial
 from typing import Any
 from uuid import UUID
 
 import anyio
 import httpx2
 from fastapi import FastAPI
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from llm_gateway.auth import keys
 from llm_gateway.auth.keys import AppKey
 from llm_gateway.auth.store import KeyStore
 from llm_gateway.config import get_settings
+from llm_gateway.db import make_engine
+from llm_gateway.limits import ledger
+from llm_gateway.limits.budget import BudgetGuard
+from llm_gateway.limits.ledger import UsageLedger
 from llm_gateway.limits.rate import RateLimiter
 from llm_gateway.main import create_app, make_redis
+from llm_gateway.pipeline.admission import Admission
 from llm_gateway.providers.base import UpstreamError
 from llm_gateway.providers.registry import Providers
 from llm_gateway.routing.catalog import Catalog, build_catalog
@@ -185,14 +193,36 @@ def gateway_app(
     keys: KeyStore | None = None,
     limiter: RateLimiter | None = None,
     catalog: Catalog | None = None,
+    budgets: BudgetGuard | None = None,
+    usage: UsageLedger | None = None,
 ) -> FastAPI:
     """The real app with `provider` as its only provider and TEST_KEY as its only key, which
-    has no rate limits. The default limiter's Redis is unreachable. The lifespan doesn't run."""
+    has no rate limits or budgets. By default Redis and Postgres are unreachable (the ledger
+    is never flushed). The lifespan doesn't run."""
     app = create_app()
     app.state.router = fake_router(provider, catalog)
     app.state.keys = keys or key_store()
-    app.state.limiter = limiter or unreachable_limiter()
+    app.state.admission = admission(limiter, budgets, usage)
     return app
+
+
+def admission(
+    limiter: RateLimiter | None = None,
+    budgets: BudgetGuard | None = None,
+    usage: UsageLedger | None = None,
+) -> Admission:
+    """Budget periods in UTC."""
+    return Admission(
+        limiter or unreachable_limiter(),
+        budgets or unreachable_budgets(),
+        usage or idle_ledger(),
+        UTC,
+    )
+
+
+def idle_ledger() -> UsageLedger:
+    """A ledger on the conftest Postgres URL. Nothing flushes it unless a test does."""
+    return UsageLedger(make_engine(get_settings()))
 
 
 def fake_router(provider: FakeProvider, catalog: Catalog | None = None) -> Router:
@@ -206,3 +236,27 @@ def unreachable_limiter() -> RateLimiter:
     """A limiter on the conftest Redis URL, where nothing listens."""
     settings = get_settings()
     return RateLimiter(make_redis(settings), timeout_s=settings.redis_timeout_s)
+
+
+def unreachable_budgets() -> BudgetGuard:
+    """Budgets on the conftest Redis and Postgres URLs, where nothing listens."""
+    settings = get_settings()
+    seed = partial(ledger.spent, make_engine(settings))
+    return BudgetGuard(make_redis(settings), seed, timeout_s=settings.redis_timeout_s)
+
+
+class BrokenScripts:
+    """Stands in for a Redis whose every call fails, or hangs."""
+
+    def __init__(self, hang: bool = False) -> None:
+        self.calls = 0
+        self.hang = hang
+
+    def register_script(self, script: str) -> Callable[..., Awaitable[Any]]:
+        async def call(**_: Any) -> Any:
+            self.calls += 1
+            if self.hang:
+                await anyio.sleep_forever()
+            raise RedisConnectionError("down")
+
+        return call

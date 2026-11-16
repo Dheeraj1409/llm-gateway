@@ -5,10 +5,12 @@
     gateway-admin list-keys [blog-writer]
     gateway-admin revoke-key <key-id>
     gateway-admin limits blog-writer [--rpm 600] [--tpm 200000] [--user-rpm 60] [--user-tpm none]
+    gateway-admin budget blog-writer [--daily 5] [--monthly 100|none]
     gateway-admin route blog-writer [summarize] [--model lite|none]
                                     [--experiment llama3.2|none] [--percent 10]
 
 `limits` shows the app's rate limits and changes the ones given; "none" removes a limit.
+`budget` does the same for its budgets (US dollars), and shows its spend in each period.
 `route` shows the app's routing rules and changes the feature's: --model replaces the model
 the requests name; --experiment sends --percent of the feature's users to another model
 (--percent alone ramps an experiment up or down).
@@ -21,7 +23,10 @@ import argparse
 import asyncio
 import sys
 from dataclasses import asdict
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -29,6 +34,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from llm_gateway.auth import queries
 from llm_gateway.config import get_settings
 from llm_gateway.db import make_engine
+from llm_gateway.limits import ledger
+from llm_gateway.limits.budget import periods, usd
 from llm_gateway.routing import queries as routing
 from llm_gateway.routing.catalog import build_catalog
 from llm_gateway.routing.rules import Experiment, RoutingRule
@@ -51,6 +58,10 @@ def _parser() -> argparse.ArgumentParser:
     limits.add_argument("app_id")
     for name in _LIMIT_FLAGS:
         limits.add_argument(f"--{name.replace('_', '-')}", type=_limit, default=_UNCHANGED)
+    budget = commands.add_parser("budget", help="in US dollars per day and per month")
+    budget.add_argument("app_id")
+    for period in _BUDGET_FLAGS:
+        budget.add_argument(f"--{period}", type=_dollars, default=_UNCHANGED)
     route = commands.add_parser("route", help="which model each feature of an app uses")
     route.add_argument("app_id")
     route.add_argument("feature", nargs="?")
@@ -61,7 +72,9 @@ def _parser() -> argparse.ArgumentParser:
 
 
 _LIMIT_FLAGS = ("rpm", "tpm", "user_rpm", "user_tpm")
+_BUDGET_FLAGS = ("daily", "monthly")
 _UNCHANGED = object()
+_MAX_BUDGET = Decimal(10) ** 10  # apps.*_budget_usd is numeric(16, 6)
 
 
 def _limit(value: str) -> int | None:
@@ -70,6 +83,18 @@ def _limit(value: str) -> int | None:
     if not value.isdigit() or int(value) == 0:
         raise argparse.ArgumentTypeError("a positive integer or 'none'")
     return int(value)
+
+
+def _dollars(value: str) -> Decimal | None:
+    if value == "none":
+        return None
+    try:
+        amount = Decimal(value.removeprefix("$"))
+    except InvalidOperation:
+        amount = Decimal(0)
+    if not 0 < amount < _MAX_BUDGET or amount != amount.quantize(Decimal("0.000001")):
+        raise argparse.ArgumentTypeError("US dollars above 0, at most 6 decimals, or 'none'")
+    return amount
 
 
 def _model(value: str) -> str | None:
@@ -130,10 +155,30 @@ async def _command(engine: AsyncEngine, args: argparse.Namespace) -> int:
             if changes:
                 ttl = get_settings().auth_cache_ttl_s
                 print(f"gateway processes apply the change within {ttl:g} s")
+        case "budget":
+            return await _budget(engine, args)
         case "route":
             return await _route(engine, args)
         case _:
             raise AssertionError(args.command)
+    return 0
+
+
+async def _budget(engine: AsyncEngine, args: argparse.Namespace) -> int:
+    settings = get_settings()
+    changes = {p: v for p in _BUDGET_FLAGS if (v := getattr(args, p)) is not _UNCHANGED}
+    budgets = await queries.set_budgets(engine, args.app_id, changes)
+    if budgets is None:
+        print(f"error: no app {args.app_id!r}", file=sys.stderr)
+        return 1
+    current = periods(datetime.now(ZoneInfo(settings.budget_timezone)))
+    spent = await ledger.spent(engine, args.app_id, current)
+    for period, cap, amount in zip(current, (budgets.daily, budgets.monthly), spent, strict=True):
+        cap_text = "none" if cap is None else usd(cap)
+        print(f"{period.name:<8} {cap_text:<12} spent {usd(amount)} in {period.label}")
+    print(f"(periods in {settings.budget_timezone}; spend as the ledger has it, up to ~1 s behind)")
+    if changes:
+        print(f"gateway processes apply the change within {settings.auth_cache_ttl_s:g} s")
     return 0
 
 

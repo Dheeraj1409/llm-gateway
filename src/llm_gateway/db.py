@@ -2,13 +2,16 @@
 `alembic check` fails if the two drift apart."""
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     ForeignKey,
     Integer,
     LargeBinary,
     MetaData,
+    Numeric,
     SmallInteger,
     Table,
     Text,
@@ -36,6 +39,7 @@ FEATURE = "^[a-z0-9][a-z0-9_-]{0,63}$"  # as in GatewayOptions.feature
 
 # NULL passes a CHECK, so this only rejects a limit of 0 or less.
 LIMITS_POSITIVE = "rpm_limit > 0 AND tpm_limit > 0 AND user_rpm_limit > 0 AND user_tpm_limit > 0"
+BUDGETS_POSITIVE = "daily_budget_usd > 0 AND monthly_budget_usd > 0"
 
 apps = Table(
     "apps",
@@ -49,8 +53,12 @@ apps = Table(
     Column("tpm_limit", Integer),
     Column("user_rpm_limit", Integer),
     Column("user_tpm_limit", Integer),
+    # Budgets in US dollars (limits/budget.py); NULL means no budget.
+    Column("daily_budget_usd", Numeric(16, 6)),
+    Column("monthly_budget_usd", Numeric(16, 6)),
     CheckConstraint(f"id ~ '{SLUG}'", name="id_is_slug"),
     CheckConstraint(LIMITS_POSITIVE, name="limits_positive"),
+    CheckConstraint(BUDGETS_POSITIVE, name="budgets_positive"),
 )
 
 app_keys = Table(
@@ -87,6 +95,23 @@ routing_rules = Table(
         "(experiment_model IS NULL) = (experiment_percent IS NULL)", name="experiment_complete"
     ),
     CheckConstraint("experiment_percent BETWEEN 1 AND 99", name="experiment_percent_range"),
+)
+
+# Spend per app, day (in BUDGET_TIMEZONE), feature and model, written by limits/ledger.py. No
+# foreign key or checks: a row that failed one would fail the whole batch it is written in,
+# every second, and stop the ledger.
+usage_daily = Table(
+    "usage_daily",
+    metadata,
+    Column("app_id", Text, primary_key=True),
+    Column("day", Date, primary_key=True),
+    Column("feature", Text, primary_key=True),
+    Column("provider", Text, primary_key=True),
+    Column("model", Text, primary_key=True),
+    Column("requests", BigInteger, nullable=False),  # that reached a model, failed ones too
+    Column("prompt_tokens", BigInteger, nullable=False),
+    Column("completion_tokens", BigInteger, nullable=False),
+    Column("cost_nano_usd", BigInteger, nullable=False),  # 10^-9 USD
 )
 
 

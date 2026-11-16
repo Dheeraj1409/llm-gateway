@@ -4,6 +4,7 @@ import structlog
 
 from llm_gateway.observability.exchange import Exchange
 from llm_gateway.observability.timeline import LLM_STEP, READ_BODY_STEP, RETRY_WAIT_STEP, ms
+from llm_gateway.routing.catalog import NANO_PER_USD
 
 log = structlog.get_logger()
 
@@ -55,6 +56,8 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
             "user_id": ctx.user_id,
             "feature": ctx.feature,
         }
+        if ctx.budget is not None:
+            fields["budget"] = ctx.budget
         if ctx.rate_limit is not None:
             fields["rate_limit"] = ctx.rate_limit
         if ctx.route is not None:
@@ -74,6 +77,7 @@ def log_request(x: Exchange, trace_id: str | None) -> None:
             "prompt_tokens": ctx.prompt_tokens,
             "prompt_tokens_est": ctx.prompt_estimate,  # to check the estimate against
             "completion_tokens": ctx.completion_tokens,
+            "cost_usd": None if ctx.cost is None else ctx.cost / NANO_PER_USD,
             # duration_ms = read_body_ms + upstream_ms + overhead_ms (+ retry_wait_ms)
             "read_body_ms": ms(t.step_ns(READ_BODY_STEP)),
             "upstream_ms": ms(t.step_ns(LLM_STEP)),

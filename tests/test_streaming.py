@@ -14,10 +14,10 @@ from llm_gateway.pipeline.context import RequestContext
 from tests.fakes import (
     TEST_KEY,
     FakeProvider,
+    admission,
     chat_request,
     fake_router,
     gateway_app,
-    unreachable_limiter,
 )
 
 pytestmark = pytest.mark.anyio
@@ -101,9 +101,7 @@ async def test_event_stream_response_closes_its_body_when_a_write_fails() -> Non
 async def test_closing_the_relay_early_closes_the_upstream_stream() -> None:
     fake = FakeProvider()
     ctx = RequestContext("rid", Timeline(), "chat", "standard", "test-app", "u1", "default")
-    events = await chat.open_stream(
-        ctx, chat_request(stream=True), fake_router(fake), unreachable_limiter()
-    )
+    events = await chat.open_stream(ctx, chat_request(stream=True), fake_router(fake), admission())
     await anext(events)
     await events.aclose()  # what the response does when the client leaves mid-write
     assert fake.stream_closed
